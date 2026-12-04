@@ -3,6 +3,7 @@ pub mod macos;
 
 use crate::claude_bin::{ResolvedClaude, ToolchainMount, discover_user_toolchains};
 use crate::config::Config;
+use crate::device_identity::{DeviceProfile, load_or_create_profile};
 use crate::paths::GatePaths;
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
@@ -18,6 +19,14 @@ pub enum SandboxTarget {
     Shell {
         args: Vec<String>,
     },
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedToolchainMount {
+    pub host_path: PathBuf,
+    pub guest_path: PathBuf,
+    pub add_to_path: bool,
+    pub env_hint: Option<(&'static str, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -39,6 +48,8 @@ pub struct SandboxSpec {
     /// True only for `sandbox-claude login --browser-callback` so host browser can reach localhost callback.
     pub allow_host_loopback_login: bool,
     pub toolchains: Vec<ToolchainMount>,
+    /// Persistent virtual device identity used on Linux when `config.privacy.enabled` is true.
+    pub device_profile: Option<DeviceProfile>,
 }
 
 impl SandboxSpec {
@@ -71,6 +82,12 @@ impl SandboxSpec {
             Vec::new()
         };
 
+        let device_profile = if cfg!(target_os = "linux") && config.privacy.enabled {
+            Some(load_or_create_profile(&paths.sandbox_home)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             workspace,
             host_home,
@@ -84,25 +101,90 @@ impl SandboxSpec {
             shared_resolv_conf,
             allow_host_loopback_login,
             toolchains,
+            device_profile,
         })
+    }
+
+    /// Resolves host toolchain directories to guest paths.
+    /// When `remap_paths` is true, any toolchain under `host_home` or `/run/user/` is mounted under
+    /// `/var/local/toolchains/...` so the real host username/UID never leaks into `PATH` or mount paths.
+    pub fn resolve_toolchain_mounts(&self, remap_paths: bool) -> Vec<ResolvedToolchainMount> {
+        let mut out = Vec::with_capacity(self.toolchains.len());
+        for (idx, tc) in self.toolchains.iter().enumerate() {
+            if !remap_paths {
+                out.push(ResolvedToolchainMount {
+                    host_path: tc.host_path.clone(),
+                    guest_path: tc.host_path.clone(),
+                    add_to_path: tc.add_to_path,
+                    env_hint: None,
+                });
+                continue;
+            }
+
+            let (guest_path, env_hint) = if let Ok(rel) = tc.host_path.strip_prefix(&self.host_home) {
+                let mut guest = PathBuf::from("/var/local/toolchains");
+                for comp in rel.components() {
+                    let seg = comp.as_os_str().to_string_lossy();
+                    let cleaned = seg.trim_start_matches('.');
+                    let part = if cleaned.is_empty() { "dot" } else { cleaned };
+                    guest.push(part);
+                }
+                let rel_str = rel.to_string_lossy();
+                let guest_str = guest.to_string_lossy().into_owned();
+                let hint = if rel_str == ".rustup" {
+                    Some(("RUSTUP_HOME", guest_str))
+                } else if rel_str == ".nvm" {
+                    Some(("NVM_DIR", guest_str))
+                } else if rel_str == ".pyenv" {
+                    Some(("PYENV_ROOT", guest_str))
+                } else if rel_str == ".volta" {
+                    Some(("VOLTA_HOME", guest_str))
+                } else if rel_str == ".local/share/fnm" {
+                    Some(("FNM_DIR", guest_str))
+                } else {
+                    None
+                };
+                (guest, hint)
+            } else if tc.host_path.starts_with("/run/user") {
+                let leaf = tc
+                    .host_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("shim");
+                (
+                    PathBuf::from(format!("/var/local/toolchains/runtime-{}-{}", idx, leaf)),
+                    None,
+                )
+            } else {
+                (tc.host_path.clone(), None)
+            };
+
+            out.push(ResolvedToolchainMount {
+                host_path: tc.host_path.clone(),
+                guest_path,
+                add_to_path: tc.add_to_path,
+                env_hint,
+            });
+        }
+        out
     }
 
     /// Builds a scrubbed environment map containing ONLY safe terminal/locale vars,
     /// sandboxed HOME/CLAUDE_CONFIG_DIR/XDG caches, and explicit config passthrough vars.
-    pub fn build_sanitized_env(&self, sandbox_home_in_guest: &Path) -> BTreeMap<String, String> {
+    pub fn build_sanitized_env(
+        &self,
+        sandbox_home_in_guest: &Path,
+        guest_user: &str,
+        guest_shell: &str,
+        toolchains: &[ResolvedToolchainMount],
+        apply_linux_privacy: bool,
+    ) -> BTreeMap<String, String> {
         let mut envs = BTreeMap::new();
+        let privacy = &self.config.privacy;
+        let privacy_active = apply_linux_privacy && privacy.enabled;
 
-        // 1. Safe terminal & locale vars
-        for key in [
-            "TERM",
-            "COLORTERM",
-            "LANG",
-            "LC_ALL",
-            "LC_CTYPE",
-            "TZ",
-            "NO_COLOR",
-            "FORCE_COLOR",
-        ] {
+        // 1. Safe terminal vars
+        for key in ["TERM", "COLORTERM", "NO_COLOR", "FORCE_COLOR"] {
             if let Ok(val) = env::var(key) {
                 envs.insert(key.to_string(), val);
             }
@@ -110,11 +192,38 @@ impl SandboxSpec {
         envs.entry("TERM".to_string())
             .or_insert_with(|| "xterm-256color".to_string());
 
-        // 2. Clean PATH (system dirs + discovered read-only user toolchains)
+        // Timezone: override with privacy.timezone when configured, otherwise inherit host TZ
+        if privacy_active && !privacy.timezone.trim().is_empty() {
+            envs.insert("TZ".to_string(), privacy.timezone.trim().to_string());
+        } else if let Ok(val) = env::var("TZ") {
+            envs.insert("TZ".to_string(), val);
+        }
+
+        // Locale: override with privacy.locale when configured, otherwise inherit host locale vars
+        if privacy_active && !privacy.locale.trim().is_empty() {
+            let loc = privacy.locale.trim().to_string();
+            envs.insert("LANG".to_string(), loc.clone());
+            envs.insert("LC_ALL".to_string(), loc.clone());
+            envs.insert("LC_CTYPE".to_string(), loc);
+        } else {
+            for key in ["LANG", "LC_ALL", "LC_CTYPE"] {
+                if let Ok(val) = env::var(key) {
+                    envs.insert(key.to_string(), val);
+                }
+            }
+        }
+
+        // 2. Clean PATH (discovered read-only user toolchains at guest paths + system dirs)
         let mut path_entries: Vec<String> = Vec::new();
-        for tc in &self.toolchains {
+        for tc in toolchains {
             if tc.add_to_path {
-                path_entries.push(tc.host_path.to_string_lossy().into_owned());
+                let s = tc.guest_path.to_string_lossy().into_owned();
+                if !path_entries.iter().any(|e| e == &s) {
+                    path_entries.push(s);
+                }
+            }
+            if let Some((k, v)) = &tc.env_hint {
+                envs.insert((*k).to_string(), v.clone());
             }
         }
         #[cfg(target_os = "macos")]
@@ -163,9 +272,9 @@ impl SandboxSpec {
             .into_owned();
 
         envs.insert("HOME".to_string(), home_str.clone());
-        envs.insert("USER".to_string(), "sandbox".to_string());
-        envs.insert("LOGNAME".to_string(), "sandbox".to_string());
-        envs.insert("SHELL".to_string(), "/bin/sh".to_string());
+        envs.insert("USER".to_string(), guest_user.to_string());
+        envs.insert("LOGNAME".to_string(), guest_user.to_string());
+        envs.insert("SHELL".to_string(), guest_shell.to_string());
         envs.insert("CLAUDE_CONFIG_DIR".to_string(), claude_dir);
         envs.insert("XDG_CACHE_HOME".to_string(), cache_dir.clone());
         envs.insert("XDG_CONFIG_HOME".to_string(), config_dir);
@@ -181,11 +290,14 @@ impl SandboxSpec {
 
         // Prevent Claude Code from attempting to self-overwrite the read-only host binary
         envs.insert("DISABLE_AUTOUPDATER".to_string(), "1".to_string());
-        envs.insert("SANDBOX_CLAUDE_ACTIVE".to_string(), "1".to_string());
-        envs.insert(
-            "SANDBOX_CLAUDE_SCOPE".to_string(),
-            self.paths.scope_label.clone(),
-        );
+
+        if !(privacy_active && privacy.hide_sandbox_markers) {
+            envs.insert("SANDBOX_CLAUDE_ACTIVE".to_string(), "1".to_string());
+            envs.insert(
+                "SANDBOX_CLAUDE_SCOPE".to_string(),
+                self.paths.scope_label.clone(),
+            );
+        }
 
         if !self.allow_host_loopback_login {
             // Trigger native URL + paste-code OAuth flow if user runs `/login` inside sandbox

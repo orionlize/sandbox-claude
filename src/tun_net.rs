@@ -26,7 +26,6 @@ mod linux_impl {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::os::fd::{AsRawFd, FromRawFd, RawFd};
     use std::path::Path;
-    use std::process::Stdio;
     use std::sync::{Arc, Mutex};
     use tokio::io::unix::AsyncFd;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -456,18 +455,14 @@ mod linux_impl {
             )
         })?;
         let _ = fs::remove_file(bwrap_args_file);
-        let bwrap_args: Vec<String> =
-            serde_json::from_str(&args_raw).context("failed to parse bwrap args JSON")?;
+        let plan: crate::sandbox::linux::BwrapLaunchPlan =
+            serde_json::from_str(&args_raw).context("failed to parse bwrap launch plan JSON")?;
 
         let tasks = spawn_tun_bridge_tasks(setup, gate_sock, fake_ip_cidr)?;
 
-        // Launch `bwrap --unshare-all --share-net --uid <real_uid> --gid <real_gid> --cap-drop ALL ...`
-        let mut child = tokio::process::Command::new("bwrap")
-            .args(&bwrap_args)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
+        // Launch `bwrap --unshare-all --share-net --uid <uid> --gid <gid> --cap-drop ALL ...`
+        // with in-memory `--ro-bind-data` device identity overrides
+        let mut child = crate::sandbox::linux::spawn_bwrap_plan(&plan, None)
             .context("failed to launch `bwrap` inside isolated TUN netns")?;
 
         let status = child.wait().await?;

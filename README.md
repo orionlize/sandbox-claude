@@ -25,7 +25,12 @@
    - 内置 **Network Watchdog**：Linux 监听内核 **Netlink**、macOS 监听 **BSD `PF_ROUTE`**，叠加定时上游探活与可选出口 IP 锁定（`pin_egress_ip`）。
    - 宿主机网卡/路由一旦波动或出口 IP 漂移，毫秒级触发熔断并**仅切断共享沙盒出口（断开所有活跃代理连接并拒绝新连接），不会强行退出任何 Claude Code 进程**，保留当前会话上下文；默认 `auto` 模式待网络稳定 5 秒后自动验证并恢复联网（必要时自动热重启 Sidecar 适配新网卡 IP），也可手动执行 `sc net resume` 或切为 `manual` 模式。
 4. **直接挂载工作目录 + 防逃逸加固**
-   - 当前工作目录按原路径直接读写挂载；自动保护 `.git/hooks` 只读，屏蔽宿主机 `~/.ssh`、`~/.aws` 等敏感目录及环境变量。
+   - 自动保护 `.git/hooks` 只读，屏蔽宿主机 `~/.ssh`、`~/.aws` 等敏感目录及环境变量。
+5. **Linux 设备指纹隐藏与持久化虚拟设备画像（`[privacy]`，默认全开启）**
+   - 每个账号池自动生成并持久化一份逼真、自洽的虚拟设备身份（`pools/<account>/device-profile.json`），既不暴露宿主机真实指纹，又保证同一账号跨会话设备画像稳定、多账号互不关联。
+   - 通过 `bwrap` 内存直注（`--ro-bind-data`，零临时文件、不泄露宿主机路径）全量屏蔽/伪造：UTS `hostname`、虚拟 UID/GID (`1000`)、`/etc/machine-id`、`/var/lib/dbus/machine-id`、`/etc/hostname`、`/etc/hosts`、`/etc/passwd`、`/etc/group`、`/etc/subuid`、`/etc/subgid`、`/etc/fstab`、`/etc/crypttab`、`/etc/ssh`（空 tmpfs）、`/proc/sys/kernel/random/boot_id`、`/proc/cmdline`、`/proc/version`、`/proc/cpuinfo`（架构一致）、`/proc/meminfo`、`/proc/uptime`、时区与语言环境。
+   - 隐藏 `SANDBOX_CLAUDE_*` 沙盒特征环境变量，默认将当前项目重映射为 `/workspace/<目录名>`、宿主机 `$HOME` 工具链重映射至 `/var/local/toolchains/`，彻底避免宿主机真实用户名泄露到 `PWD`/`PATH`。
+   - 支持随时查看或轮换指定账号的虚拟设备画像：`sc account identity [账号名] [--rotate]`。
 
 ## 快速开始（极简用法）
 
@@ -61,6 +66,8 @@ sc account                          # 列出所有账号及登录状态（别名
 sc account use work                 # 将默认账号切换为 work
 sc account rename alice-corp work   # 重命名自动生成的账号名（别名：mv）
 sc account rm personal              # 删除 personal 账号目录
+sc account identity work            # 查看 work 账号的 Linux 虚拟设备画像
+sc account identity work --rotate   # 轮换 work 账号的 Linux 虚拟设备画像
 
 # 5. 以后每天直接启动（多账号时交互启动自动弹出选择菜单，回车用默认账号；所有参数原样透传给 claude）
 sc
@@ -123,4 +130,13 @@ sanitize_config = true    # 自动去除宿主机 TUN/控制端口，注入临�
 enabled = true
 watch_host_network = true
 recovery = "auto"         # 宿主机网络波动只断沙盒网，不退 Claude Code；网络稳定后自动恢复（也可改为 "manual"）
+
+[privacy]
+enabled = true            # Linux 设备指纹屏蔽 + 按账号持久化虚拟设备画像
+mask_os_identity = true   # 伪造 hostname/UID/machine-id/boot_id/passwd/ssh/fstab 等
+mask_hardware_info = true # 伪造 /proc/cpuinfo、/proc/meminfo、/proc/uptime
+hide_sandbox_markers = true
+virtual_workspace = true  # 工作区映射至 /workspace/<目录名>，避免泄露宿主机用户名
+timezone = "UTC"
+locale = "C.UTF-8"
 ```

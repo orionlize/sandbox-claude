@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod control;
 mod daemon;
+mod device_identity;
 mod killswitch;
 mod paths;
 mod probe;
@@ -974,6 +975,44 @@ async fn run_account_command(
                     clean
                 );
             }
+            Ok(0)
+        }
+        AccountAction::Identity { name, rotate } => {
+            let target_name = paths::sanitize_name(name.as_deref().unwrap_or(&default_name));
+            let home_dir = account::account_dir(&root, &target_name).join("home");
+            let profile_path = device_identity::profile_path_for_sandbox_home(&home_dir);
+            let profile = if rotate {
+                let p = device_identity::regenerate_profile(&home_dir)?;
+                println!("Rotated Linux virtual device identity for account `{}`:", target_name);
+                p
+            } else {
+                let existed = device_identity::load_existing_profile(&home_dir).is_some();
+                let p = device_identity::load_or_create_profile(&home_dir)?;
+                if existed {
+                    println!("Linux virtual device identity for account `{}`:", target_name);
+                } else {
+                    println!(
+                        "Initialized Linux virtual device identity for account `{}`:",
+                        target_name
+                    );
+                }
+                p
+            };
+            println!("  profile file:  {}", profile_path.display());
+            println!("  hostname:      {}", profile.hostname);
+            println!(
+                "  user / uid:    {} ({}:{})",
+                profile.username, profile.uid, profile.gid
+            );
+            println!("  machine-id:    {}", profile.machine_id);
+            println!("  boot-id:       {}", profile.boot_id);
+            println!("  rootfs uuid:   {}", profile.root_fs_uuid);
+            println!("  cpu:           {} ({} cores)", profile.cpu_model, profile.cpu_cores);
+            println!(
+                "  memory:        {} KiB (~{} GiB)",
+                profile.mem_total_kb,
+                (profile.mem_total_kb + 524_288) / 1_048_576
+            );
             Ok(0)
         }
     }
@@ -2278,6 +2317,24 @@ async fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<i32> {
                 println!("Sandbox backend:   MISSING (`bwrap` not found; install bubblewrap)");
             }
         }
+        println!(
+            "Device privacy:    {} (os_id={}, hw_proc={}, hide_markers={}, virtual_ws={}, tz={}, locale={})",
+            if cfg.privacy.enabled { "ENABLED" } else { "disabled" },
+            cfg.privacy.mask_os_identity,
+            cfg.privacy.mask_hardware_info,
+            cfg.privacy.hide_sandbox_markers,
+            cfg.privacy.virtual_workspace,
+            if cfg.privacy.timezone.is_empty() {
+                "inherit"
+            } else {
+                &cfg.privacy.timezone
+            },
+            if cfg.privacy.locale.is_empty() {
+                "inherit"
+            } else {
+                &cfg.privacy.locale
+            },
+        );
         let tun_dev = std::path::Path::new("/dev/net/tun");
         if tun_dev.exists() {
             println!("Rootless TUN dev:  OK (/dev/net/tun available for `--tun` virtual NIC mode)");

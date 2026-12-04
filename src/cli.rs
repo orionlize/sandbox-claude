@@ -407,6 +407,15 @@ pub enum AccountAction {
         #[arg(long)]
         force: bool,
     },
+    /// Show or rotate the persistent Linux virtual device identity for an account
+    #[command(alias = "id", alias = "device")]
+    Identity {
+        /// Account name (defaults to the current default account)
+        name: Option<String>,
+        /// Generate and save a brand-new virtual device identity (hostname, machine-id, boot_id, hardware specs)
+        #[arg(long)]
+        rotate: bool,
+    },
 }
 
 #[cfg(test)]
@@ -540,6 +549,17 @@ mod tests {
                     ref new_name
                 })
             }) if old_name == "alice-company" && new_name == "work"
+        ));
+
+        let c14 = Cli::try_parse_from(["sc", "account", "identity", "work", "--rotate"]).unwrap();
+        assert!(matches!(
+            c14.command,
+            Some(Command::Account {
+                action: Some(AccountAction::Identity {
+                    name: Some(ref n),
+                    rotate: true,
+                })
+            }) if n == "work"
         ));
     }
 }

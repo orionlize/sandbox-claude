@@ -9,6 +9,7 @@ pub struct Config {
     pub claude: ClaudeConfig,
     pub network: NetworkConfig,
     pub filesystem: FilesystemConfig,
+    pub privacy: PrivacyConfig,
     pub env: EnvConfig,
 }
 
@@ -241,6 +242,31 @@ pub struct FilesystemConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct PrivacyConfig {
+    /// Enable Linux device fingerprint masking & persistent per-account virtual device identity.
+    pub enabled: bool,
+    /// Spoof UTS hostname, virtual UID/GID (1000), `/etc/machine-id`, `/var/lib/dbus/machine-id`,
+    /// `/etc/hostname`, `/etc/hosts`, `/etc/passwd`, `/etc/group`, `/etc/subuid`, `/etc/subgid`,
+    /// `/etc/fstab`, `/etc/crypttab`, `/etc/machine-info`, `/etc/mailname`, `/etc/ssh`,
+    /// `/proc/sys/kernel/random/boot_id`, `/proc/cmdline`, and `/proc/version`.
+    pub mask_os_identity: bool,
+    /// Spoof `/proc/cpuinfo`, `/proc/meminfo`, and `/proc/uptime` using the account's virtual profile.
+    pub mask_hardware_info: bool,
+    /// Omit `SANDBOX_CLAUDE_*` marker env vars and mount internal binaries at neutral guest paths.
+    pub hide_sandbox_markers: bool,
+    /// Map current workspace to `/workspace/<repo_name>` and remap `$HOME` toolchains under
+    /// `/var/local/toolchains/` so real host username never appears in `PWD` or `PATH`.
+    pub virtual_workspace: bool,
+    /// Fixed timezone injected inside Linux sandbox (`TZ` + `/etc/localtime` override, e.g. "UTC").
+    /// Set to `""` to inherit host timezone.
+    pub timezone: String,
+    /// Fixed locale injected inside Linux sandbox (`LANG` / `LC_ALL` / `LC_CTYPE`, e.g. "C.UTF-8").
+    /// Set to `""` to inherit host locale.
+    pub locale: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EnvConfig {
     pub passthrough: Vec<String>,
 }
@@ -251,6 +277,7 @@ impl Default for Config {
             claude: ClaudeConfig::default(),
             network: NetworkConfig::default(),
             filesystem: FilesystemConfig::default(),
+            privacy: PrivacyConfig::default(),
             env: EnvConfig::default(),
         }
     }
@@ -351,6 +378,20 @@ impl Default for FilesystemConfig {
             extra_ro_binds: Vec::new(),
             deny_workspace_paths: Vec::new(),
             auto_mount_toolchains: true,
+        }
+    }
+}
+
+impl Default for PrivacyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            mask_os_identity: true,
+            mask_hardware_info: true,
+            hide_sandbox_markers: true,
+            virtual_workspace: true,
+            timezone: "UTC".to_string(),
+            locale: "C.UTF-8".to_string(),
         }
     }
 }
@@ -751,6 +792,33 @@ deny_workspace_paths = {deny_workspace_paths}
 auto_mount_toolchains = {auto_mount_toolchains}
 
 
+[privacy]
+# Linux 设备指纹屏蔽与按账号持久化虚拟设备画像（总开关，推荐 true）
+# 每个账号池会自动生成一份固定、逼真且自洽的虚拟设备身份（pools/<account>/device-profile.json）
+enabled = {privacy_enabled}
+
+# 屏蔽并伪造 OS 身份文件：UTS hostname、虚拟 UID/GID(1000)、/etc/machine-id、/var/lib/dbus/machine-id、
+# /etc/hostname、/etc/hosts、/etc/passwd、/etc/group、/etc/subuid、/etc/subgid、/etc/fstab、
+# /etc/crypttab、/etc/ssh(空 tmpfs)、/proc/sys/kernel/random/boot_id、/proc/cmdline、/proc/version
+mask_os_identity = {privacy_mask_os_identity}
+
+# 伪造硬件与运行态 proc 信息：/proc/cpuinfo（与当前架构一致）、/proc/meminfo、/proc/uptime
+mask_hardware_info = {privacy_mask_hardware_info}
+
+# 隐藏沙盒特征：不注入 SANDBOX_CLAUDE_* 环境变量，并将内部入口挂载到中性路径（/run/bin/...）
+hide_sandbox_markers = {privacy_hide_sandbox_markers}
+
+# 虚拟工作区与工具链路径重映射：将当前项目映射到 /workspace/<目录名>，宿主机 $HOME 工具链映射到 /var/local/toolchains/，
+# 彻底避免宿主机真实用户名出现在 PWD 与 PATH 中（如需按宿主机原绝对路径挂载可设为 false）
+virtual_workspace = {privacy_virtual_workspace}
+
+# 沙盒内固定时区（同步注入 TZ 并覆写 /etc/localtime，如 "UTC" 或 "America/New_York"；留空 "" 则继承宿主机）
+timezone = {privacy_timezone}
+
+# 沙盒内固定语言环境（如 "C.UTF-8" 或 "en_US.UTF-8"；留空 "" 则继承宿主机）
+locale = {privacy_locale}
+
+
 [env]
 # 允许从宿主机透传进沙盒的环境变量白名单（代理相关变量始终被强制屏蔽，不可透传）
 passthrough = {env_passthrough}
@@ -800,6 +868,13 @@ passthrough = {env_passthrough}
         extra_ro_binds = toml_str_array(&cfg.filesystem.extra_ro_binds),
         deny_workspace_paths = toml_str_array(&cfg.filesystem.deny_workspace_paths),
         auto_mount_toolchains = cfg.filesystem.auto_mount_toolchains,
+        privacy_enabled = cfg.privacy.enabled,
+        privacy_mask_os_identity = cfg.privacy.mask_os_identity,
+        privacy_mask_hardware_info = cfg.privacy.mask_hardware_info,
+        privacy_hide_sandbox_markers = cfg.privacy.hide_sandbox_markers,
+        privacy_virtual_workspace = cfg.privacy.virtual_workspace,
+        privacy_timezone = toml_str(&cfg.privacy.timezone),
+        privacy_locale = toml_str(&cfg.privacy.locale),
         env_passthrough = toml_str_array(&cfg.env.passthrough),
     )
 }
@@ -827,6 +902,13 @@ mod tests {
         assert_eq!(parsed.network.tun.check_host, "claude.ai");
         assert_eq!(parsed.network.tun.check_port, 443);
         assert_eq!(parsed.network.allow_domains, cfg.network.allow_domains);
+        assert!(parsed.privacy.enabled);
+        assert!(parsed.privacy.mask_os_identity);
+        assert!(parsed.privacy.mask_hardware_info);
+        assert!(parsed.privacy.hide_sandbox_markers);
+        assert!(parsed.privacy.virtual_workspace);
+        assert_eq!(parsed.privacy.timezone, "UTC");
+        assert_eq!(parsed.privacy.locale, "C.UTF-8");
     }
 
     #[test]

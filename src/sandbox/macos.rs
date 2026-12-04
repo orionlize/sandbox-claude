@@ -182,7 +182,14 @@ pub async fn run_seatbelt_sandbox(spec: &SandboxSpec) -> Result<i32> {
         SandboxTarget::Shell { args } => (PathBuf::from("/bin/zsh"), args.clone()),
     };
 
-    let mut envs = spec.build_sanitized_env(&spec.paths.sandbox_home);
+    let toolchains = spec.resolve_toolchain_mounts(false);
+    let mut envs = spec.build_sanitized_env(
+        &spec.paths.sandbox_home,
+        "sandbox",
+        "/bin/zsh",
+        &toolchains,
+        false,
+    );
     if let Some(port) = spec.proxy_tcp_port {
         let (http_url, socks_url) = match &spec.proxy_token {
             Some(tok) => (
@@ -279,6 +286,7 @@ mod tests {
             shared_resolv_conf: None,
             allow_host_loopback_login: false,
             toolchains: vec![],
+            device_profile: None,
         };
 
         let sb = generate_seatbelt_profile(&spec).unwrap();
