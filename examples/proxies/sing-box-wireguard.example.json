@@ -1,0 +1,51 @@
+{
+  // ============================================================================
+  // sandbox-claude 专属 WireGuard 出站示例（基于 sing-box 用户态 WireGuard，双端零 root）
+  // 复制为 ~/.config/sandbox-claude/proxies/wg.json 并填入你的 WireGuard 密钥与对端，
+  // 然后执行: sc use wg
+  //
+  // 优势：Linux 与 macOS 均无需 root、无需在宿主机创建 wg0/utun 网卡，不污染宿主机路由！
+  // ============================================================================
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "tag": "remote-dns",
+        "address": "1.1.1.1",
+        "detour": "wg-out"
+      }
+    ],
+    "strategy": "ipv4_only"
+  },
+  "inbounds": [
+    {
+      "type": "socks",
+      "tag": "sandbox-claude-in",
+      "listen": "127.0.0.1",
+      "listen_port": 10808
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "wireguard",
+      "tag": "wg-out",
+      "server": "YOUR_WG_ENDPOINT_IP",
+      "server_port": 51820,
+      "local_address": [
+        "10.66.66.2/32"
+      ],
+      "private_key": "YOUR_WG_PRIVATE_KEY",
+      "peer_public_key": "YOUR_WG_PEER_PUBLIC_KEY",
+      // 如无 PreSharedKey 可删除此行
+      "pre_shared_key": "YOUR_OPTIONAL_PRESHARED_KEY",
+      "mtu": 1280
+    }
+  ],
+  "route": {
+    "final": "wg-out",
+    "auto_detect_interface": true
+  }
+}

@@ -1,0 +1,2026 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>sandbox-claude (sc) 沙盒工作原理与系统架构全景</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --bg-elev: #111827;
+      --bg-card: #141c2c;
+      --bg-code: #0d1320;
+      --border: #233047;
+      --border-strong: #33486b;
+      --text: #e6edf7;
+      --text-muted: #94a3b8;
+      --text-dim: #64748b;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.14);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.14);
+      --red: #f87171;
+      --red-soft: rgba(248, 113, 113, 0.14);
+      --purple: #a78bfa;
+      --purple-soft: rgba(167, 139, 250, 0.14);
+      --cyan: #22d3ee;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+      --radius: 14px;
+      --radius-sm: 8px;
+      --sidebar-w: 268px;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, sans-serif;
+      --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    [data-theme="light"] {
+      --bg: #f8fafc;
+      --bg-elev: #ffffff;
+      --bg-card: #ffffff;
+      --bg-code: #f1f5f9;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-muted: #475569;
+      --text-dim: #64748b;
+      --accent: #0284c7;
+      --accent-soft: rgba(2, 132, 199, 0.1);
+      --green: #059669;
+      --green-soft: rgba(5, 150, 105, 0.1);
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.12);
+      --red: #dc2626;
+      --red-soft: rgba(220, 38, 38, 0.1);
+      --purple: #7c3aed;
+      --purple-soft: rgba(124, 58, 237, 0.1);
+      --cyan: #0891b2;
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.68;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* Layout */
+    .layout {
+      display: flex;
+      min-height: 100vh;
+    }
+
+    .sidebar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      bottom: 0;
+      width: var(--sidebar-w);
+      background: var(--bg-elev);
+      border-right: 1px solid var(--border);
+      padding: 20px 16px;
+      overflow-y: auto;
+      z-index: 40;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 8px;
+    }
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, var(--accent), var(--purple));
+      display: grid;
+      place-items: center;
+      color: #fff;
+      font-weight: 800;
+      font-family: var(--font-mono);
+      font-size: 14px;
+      flex-shrink: 0;
+      box-shadow: 0 4px 14px rgba(56, 189, 248, 0.35);
+    }
+    .brand-title {
+      font-weight: 700;
+      font-size: 15px;
+      line-height: 1.2;
+    }
+    .brand-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .nav-group-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-dim);
+      padding: 0 10px;
+      margin-bottom: 4px;
+      font-weight: 600;
+    }
+
+    .nav-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .nav-list a {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      color: var(--text-muted);
+      text-decoration: none;
+      font-size: 13.5px;
+      transition: all 0.15s ease;
+    }
+    .nav-list a:hover {
+      background: var(--accent-soft);
+      color: var(--text);
+    }
+    .nav-list a.active {
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 600;
+    }
+    .nav-num {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      opacity: 0.65;
+      width: 18px;
+    }
+
+    .sidebar-footer {
+      margin-top: auto;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .theme-btn {
+      width: 100%;
+      padding: 8px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      font-size: 12.5px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: all 0.15s ease;
+    }
+    .theme-btn:hover { border-color: var(--accent); color: var(--accent); }
+
+    .main {
+      margin-left: var(--sidebar-w);
+      flex: 1;
+      padding: 36px 44px 84px;
+      max-width: calc(100% - var(--sidebar-w));
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+
+    /* Hero */
+    .hero {
+      position: relative;
+      padding: 32px 34px;
+      border-radius: 18px;
+      background:
+        radial-gradient(900px 300px at 90% -20%, rgba(56, 189, 248, 0.18), transparent 65%),
+        radial-gradient(600px 260px at 10% 110%, rgba(167, 139, 250, 0.15), transparent 60%),
+        var(--bg-card);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow);
+      margin-bottom: 36px;
+      overflow: hidden;
+    }
+    .hero-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-family: var(--font-mono);
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text-muted);
+    }
+    .badge.accent { border-color: rgba(56, 189, 248, 0.4); color: var(--accent); background: var(--accent-soft); }
+    .badge.green { border-color: rgba(52, 211, 153, 0.4); color: var(--green); background: var(--green-soft); }
+    .badge.purple { border-color: rgba(167, 139, 250, 0.4); color: var(--purple); background: var(--purple-soft); }
+    .badge.amber { border-color: rgba(251, 191, 36, 0.4); color: var(--amber); background: var(--amber-soft); }
+    .badge.red { border-color: rgba(248, 113, 113, 0.4); color: var(--red); background: var(--red-soft); }
+
+    .hero h1 {
+      margin: 0 0 10px;
+      font-size: 30px;
+      line-height: 1.25;
+      letter-spacing: -0.02em;
+    }
+    .hero p {
+      margin: 0;
+      color: var(--text-muted);
+      font-size: 15.5px;
+      max-width: 820px;
+    }
+
+    .pillar-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 14px;
+      margin-top: 24px;
+    }
+    .pillar {
+      padding: 16px;
+      border-radius: 12px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+    }
+    .pillar-k {
+      font-size: 11.5px;
+      font-family: var(--font-mono);
+      color: var(--accent);
+      margin-bottom: 6px;
+      font-weight: 600;
+    }
+    .pillar-t {
+      font-size: 14.5px;
+      font-weight: 700;
+      margin-bottom: 6px;
+    }
+    .pillar-d {
+      font-size: 12.8px;
+      color: var(--text-muted);
+      line-height: 1.55;
+    }
+
+    /* Sections */
+    section {
+      margin-bottom: 48px;
+      scroll-margin-top: 24px;
+    }
+    .sec-head {
+      display: flex;
+      align-items: baseline;
+      gap: 12px;
+      margin-bottom: 18px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .sec-num {
+      font-family: var(--font-mono);
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 3px 9px;
+      border-radius: 6px;
+    }
+    .sec-head h2 {
+      margin: 0;
+      font-size: 22px;
+      letter-spacing: -0.015em;
+    }
+    .sec-sub {
+      margin-left: auto;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-dim);
+    }
+
+    /* Cards & Grids */
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px 22px;
+      box-shadow: var(--shadow);
+    }
+    .card + .card { margin-top: 16px; }
+    .card h3 {
+      margin: 0 0 10px;
+      font-size: 16.5px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .card p { margin: 0 0 10px; color: var(--text-muted); font-size: 14.2px; }
+    .card p:last-child { margin-bottom: 0; }
+
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+
+    /* Inline code & code blocks */
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.87em;
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      padding: 1.5px 6px;
+      border-radius: 5px;
+      color: var(--accent);
+    }
+    pre {
+      margin: 12px 0 0;
+      padding: 14px 16px;
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 12.6px;
+      line-height: 1.6;
+      color: var(--text);
+    }
+    pre .c { color: var(--text-dim); }
+    pre .k { color: var(--purple); }
+    pre .s { color: var(--green); }
+    pre .v { color: var(--amber); }
+
+    /* Tabs */
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    .tab-btn {
+      padding: 8px 14px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text-muted);
+      font-size: 13.2px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .tab-btn:hover { border-color: var(--accent); color: var(--text); }
+    .tab-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+
+    /* SVG Diagram box */
+    .diagram-box {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      overflow-x: auto;
+    }
+    .diagram-box svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      min-width: 780px;
+    }
+    .diagram-caption {
+      margin-top: 12px;
+      font-size: 13px;
+      color: var(--text-muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 14px;
+      align-items: center;
+    }
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+    }
+    .dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 3px;
+      display: inline-block;
+    }
+
+    /* Interactive Stepper */
+    .stepper {
+      display: grid;
+      grid-template-columns: 300px 1fr;
+      gap: 18px;
+    }
+    .step-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .step-btn {
+      text-align: left;
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--text);
+      cursor: pointer;
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      transition: all 0.15s ease;
+    }
+    .step-btn:hover { border-color: var(--border-strong); }
+    .step-btn.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .step-idx {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      display: grid;
+      place-items: center;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--accent);
+      flex-shrink: 0;
+    }
+    .step-btn.active .step-idx {
+      background: var(--accent);
+      color: #0b0f17;
+      border-color: var(--accent);
+    }
+    .step-title { font-size: 13.5px; font-weight: 600; line-height: 1.3; }
+    .step-sub { font-size: 11.5px; color: var(--text-muted); margin-top: 2px; font-family: var(--font-mono); }
+
+    .step-detail {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .step-detail-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .step-detail h3 { margin: 0; font-size: 17px; }
+    .step-points {
+      margin: 0;
+      padding-left: 18px;
+      color: var(--text-muted);
+      font-size: 14px;
+    }
+    .step-points li { margin-bottom: 6px; }
+    .step-points strong { color: var(--text); }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--bg-card);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13.5px;
+    }
+    th, td {
+      text-align: left;
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      background: var(--bg-elev);
+      font-weight: 700;
+      font-size: 12.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+    }
+    tr:last-child td { border-bottom: none; }
+    td { color: var(--text-muted); }
+    td strong, td:first-child { color: var(--text); }
+
+    /* Callout */
+    .callout {
+      padding: 14px 16px;
+      border-radius: 10px;
+      border-left: 3px solid var(--accent);
+      background: var(--accent-soft);
+      font-size: 13.6px;
+      color: var(--text);
+      margin-top: 14px;
+    }
+    .callout.green { border-left-color: var(--green); background: var(--green-soft); }
+    .callout.amber { border-left-color: var(--amber); background: var(--amber-soft); }
+    .callout.red { border-left-color: var(--red); background: var(--red-soft); }
+
+    /* Interactive Gate Policy Simulator */
+    .sim-box {
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+      margin-top: 16px;
+    }
+    .sim-controls {
+      display: grid;
+      grid-template-columns: 1.6fr 1fr 1fr 1fr;
+      gap: 12px;
+      align-items: end;
+    }
+    .field label {
+      display: block;
+      font-size: 11.5px;
+      font-family: var(--font-mono);
+      color: var(--text-muted);
+      margin-bottom: 5px;
+    }
+    .field input, .field select {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-code);
+      color: var(--text);
+      font-family: var(--font-mono);
+      font-size: 13px;
+      outline: none;
+    }
+    .field input:focus, .field select:focus { border-color: var(--accent); }
+    .sim-presets {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 10px;
+    }
+    .chip {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-code);
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+    .chip:hover { border-color: var(--accent); color: var(--accent); }
+
+    .sim-pipeline {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 16px;
+    }
+    .gate-stage {
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      font-size: 12.5px;
+    }
+    .gate-stage.pass { border-color: rgba(52, 211, 153, 0.55); background: var(--green-soft); }
+    .gate-stage.fail { border-color: rgba(248, 113, 113, 0.65); background: var(--red-soft); }
+    .gate-stage.skip { opacity: 0.45; }
+    .gate-stage-title { font-weight: 700; font-size: 12.5px; margin-bottom: 4px; display: flex; justify-content: space-between; }
+    .gate-stage-msg { font-size: 12px; color: var(--text-muted); font-family: var(--font-mono); word-break: break-word; }
+
+    .sim-verdict {
+      margin-top: 12px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      font-family: var(--font-mono);
+      font-size: 12.8px;
+      border: 1px solid var(--border);
+      background: var(--bg-code);
+    }
+
+    /* Pump cards */
+    .pump-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-top: 14px;
+    }
+    .pump {
+      padding: 14px 16px;
+      border-radius: 10px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+    }
+    .pump-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 5px;
+      display: inline-block;
+      margin-bottom: 6px;
+    }
+
+    /* Module map */
+    .mod-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .mod-card {
+      padding: 14px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+    }
+    .mod-file {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--accent);
+      margin-bottom: 5px;
+    }
+    .mod-desc { font-size: 12.8px; color: var(--text-muted); margin-bottom: 6px; }
+    .mod-syms { font-family: var(--font-mono); font-size: 11.2px; color: var(--text-dim); }
+
+    /* Responsive */
+    .mobile-bar {
+      display: none;
+      position: sticky;
+      top: 0;
+      z-index: 35;
+      background: var(--bg-elev);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 16px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    @media (max-width: 1060px) {
+      .pillar-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .stepper { grid-template-columns: 1fr; }
+      .sim-controls { grid-template-columns: 1fr 1fr; }
+      .sim-pipeline { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .mod-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 860px) {
+      .sidebar { transform: translateX(-100%); transition: transform 0.2s ease; }
+      .sidebar.open { transform: translateX(0); box-shadow: 0 0 0 100vw rgba(0,0,0,0.45); }
+      .main { margin-left: 0; max-width: 100%; padding: 20px 18px 64px; }
+      .mobile-bar { display: flex; }
+      .grid-2, .grid-3, .pump-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="mobile-bar">
+    <strong>sandbox-claude (sc) 架构原理</strong>
+    <div style="display:flex; gap:8px;">
+      <button class="tab-btn" id="mobileMenuBtn">目录</button>
+      <button class="tab-btn" id="mobileThemeBtn">切换主题</button>
+    </div>
+  </div>
+
+  <div class="layout">
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-icon">sc</div>
+        <div>
+          <div class="brand-title">sandbox-claude</div>
+          <div class="brand-sub">Architecture &amp; Internals</div>
+        </div>
+      </div>
+
+      <div>
+        <div class="nav-group-label">核心原理导航</div>
+        <ul class="nav-list" id="tocNav">
+          <li><a href="#overview" class="active"><span class="nav-num">00</span>总览与核心设计</a></li>
+          <li><a href="#architecture"><span class="nav-num">01</span>全局分层架构图</a></li>
+          <li><a href="#lifecycle"><span class="nav-num">02</span>启动与请求全链路</a></li>
+          <li><a href="#tun-stack"><span class="nav-num">03</span>免 Root tun0 与协议栈</a></li>
+          <li><a href="#os-sandbox"><span class="nav-num">04</span>OS 原生隔离机制</a></li>
+          <li><a href="#sidecar"><span class="nav-num">05</span>Sidecar 净化与绕过</a></li>
+          <li><a href="#gate-proxy"><span class="nav-num">06</span>Gate 双协议与策略模拟</a></li>
+          <li><a href="#killswitch"><span class="nav-num">07</span>Watchdog 与热自愈</a></li>
+          <li><a href="#accounts"><span class="nav-num">08</span>多账号隔离与控制面</a></li>
+          <li><a href="#modules"><span class="nav-num">09</span>源码模块索引</a></li>
+        </ul>
+      </div>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" id="themeToggle">🌓 切换明暗主题</button>
+      </div>
+    </aside>
+
+    <!-- Main -->
+    <main class="main">
+      <div class="container">
+
+        <!-- 00 Hero -->
+        <section id="overview">
+          <div class="hero">
+            <div class="hero-badges">
+              <span class="badge accent">Rust / Tokio</span>
+              <span class="badge green">Linux bwrap + Rootless tun0</span>
+              <span class="badge purple">macOS Seatbelt SBPL</span>
+              <span class="badge amber">Fail-Closed Kill-Switch</span>
+              <span class="badge">Zero Docker Daemon</span>
+            </div>
+            <h1>sandbox-claude (<code>sc</code>) 沙盒工作原理全景</h1>
+            <p>
+              <code>sandbox-claude</code> 是一个专为 Claude Code 打造的轻量级跨平台（Linux + macOS）OS 原生沙盒 Wrapper。
+              它在无需 Docker Daemon、无需宿主机 root 权限的前提下，将 <strong>文件与进程隔离</strong>、<strong>多账号 OAuth 凭证隔离</strong>、
+              <strong>免 Root 共享虚拟网卡 <code>tun0</code></strong>、<strong>独立托管代理内核（Sidecar）</strong> 与
+              <strong>宿主机网络波动紧急熔断（Fail-Closed Kill-Switch）</strong> 深度融合为一套毫秒级启动的安全运行时。
+            </p>
+
+            <div class="pillar-grid">
+              <div class="pillar">
+                <div class="pillar-k">PILLAR 01 · ISOLATION</div>
+                <div class="pillar-t">OS 原生沙盒隔离</div>
+                <div class="pillar-d">Linux 基于 <code>bwrap</code> 命名空间与零 Capabilities；macOS 动态生成 Seatbelt SBPL，彻底屏蔽宿主机 <code>$HOME</code> 与 Keychain。</div>
+              </div>
+              <div class="pillar">
+                <div class="pillar-k">PILLAR 02 · ROOTLESS TUN</div>
+                <div class="pillar-t">多沙盒共享 <code>tun0</code></div>
+                <div class="pillar-d">私有 <code>userns+netns</code> 免 Root 创建 <code>tun0</code> + Fake-DNS + <code>smoltcp</code>，多窗口通过 <code>setns()</code> 共享同一出口，宿主机完全不可见。</div>
+              </div>
+              <div class="pillar">
+                <div class="pillar-k">PILLAR 03 · SIDECAR + GATE</div>
+                <div class="pillar-t">独立代理内核与策略网关</div>
+                <div class="pillar-d">托管独立 <code>sing-box</code>/<code>mihomo</code>/<code>xray</code>，自动剥离宿主机 TUN/控制端口并绑定物理网卡 IP；Gate 执行白名单与防 SSRF。</div>
+              </div>
+              <div class="pillar">
+                <div class="pillar-k">PILLAR 04 · FAIL-CLOSED</div>
+                <div class="pillar-t">毫秒级熔断与无损自愈</div>
+                <div class="pillar-d">监听 Netlink / <code>PF_ROUTE</code>，宿主机切网瞬间掐断活跃连接但不退出 Claude 进程；网络稳定后热重启 Sidecar，<code>tun0</code> 全程不断。</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 01 Architecture -->
+        <section id="architecture">
+          <div class="sec-head">
+            <span class="sec-num">01</span>
+            <h2>全局分层架构图（三种运行模式切换）</h2>
+            <span class="sec-sub">daemon.rs · tun_net.rs · proxy.rs · sandbox/*</span>
+          </div>
+
+          <div class="card">
+            <div class="tabs" id="archTabs">
+              <button class="tab-btn active" data-tab="arch-linux-tun">Linux 共享 TUN 模式（默认推荐）</button>
+              <button class="tab-btn" data-tab="arch-linux-proxy">Linux L7 Proxy 模式（--no-tun）</button>
+              <button class="tab-btn" data-tab="arch-macos">macOS Seatbelt 双协议模式</button>
+            </div>
+
+            <!-- Tab 1: Linux Shared TUN -->
+            <div class="tab-panel active" id="arch-linux-tun">
+              <div class="diagram-box">
+                <svg viewBox="0 0 1040 470" xmlns="http://www.w3.org/2000/svg" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+                  <defs>
+                    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+                    </marker>
+                    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+                    </marker>
+                    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+                    </marker>
+                    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171"/>
+                    </marker>
+                  </defs>
+
+                  <!-- Zone 1: Isolated Sandboxes -->
+                  <rect x="14" y="14" width="235" height="310" rx="12" fill="rgba(56,189,248,0.06)" stroke="#38bdf8" stroke-dasharray="5,4"/>
+                  <text x="28" y="36" fill="#38bdf8" font-size="12" font-weight="700">沙盒进程层 (bwrap 独立隔离)</text>
+
+                  <rect x="28" y="52" width="207" height="108" rx="9" fill="#141c2c" stroke="#33486b"/>
+                  <text x="40" y="72" fill="#e6edf7" font-size="12" font-weight="700">Sandbox #1 (Claude Code)</text>
+                  <text x="40" y="90" fill="#94a3b8" font-size="10.5">• 独立 Mount / PID / IPC / UTS</text>
+                  <text x="40" y="106" fill="#94a3b8" font-size="10.5">• --uid/gid real, --cap-drop ALL</text>
+                  <text x="40" y="122" fill="#34d399" font-size="10.5">• /etc/resolv.conf → 10.200.0.1</text>
+                  <text x="40" y="138" fill="#fbbf24" font-size="10.5">• setns() 加入共享 tun0 netns</text>
+
+                  <rect x="28" y="176" width="207" height="108" rx="9" fill="#141c2c" stroke="#33486b"/>
+                  <text x="40" y="196" fill="#e6edf7" font-size="12" font-weight="700">Sandbox #N (另一项目/账号)</text>
+                  <text x="40" y="214" fill="#94a3b8" font-size="10.5">• 独立工作区直挂 (RW)</text>
+                  <text x="40" y="230" fill="#94a3b8" font-size="10.5">• .git/hooks 只读防逃逸</text>
+                  <text x="40" y="246" fill="#a78bfa" font-size="10.5">• 独立账号池 pools/&lt;name&gt;/</text>
+                  <text x="40" y="262" fill="#fbbf24" font-size="10.5">• 零 HTTP_PROXY，透明走 L3</text>
+
+                  <text x="28" y="308" fill="#64748b" font-size="10.5">宿主机 $HOME / ~/.ssh / ~/.claude 全隐藏</text>
+
+                  <!-- Zone 2: Private Shared TUN Netns -->
+                  <rect x="280" y="14" width="250" height="310" rx="12" fill="rgba(52,211,153,0.06)" stroke="#34d399" stroke-dasharray="5,4"/>
+                  <text x="294" y="36" fill="#34d399" font-size="12" font-weight="700">私有共享 netns (__tun-holder)</text>
+                  <text x="294" y="52" fill="#94a3b8" font-size="10">unshare(CLONE_NEWUSER|CLONE_NEWNET) 宿主机不可见</text>
+
+                  <rect x="296" y="66" width="218" height="58" rx="8" fill="#141c2c" stroke="#34d399"/>
+                  <text x="308" y="86" fill="#34d399" font-size="12" font-weight="700">tun0 (10.200.0.2/24)</text>
+                  <text x="308" y="103" fill="#94a3b8" font-size="10.5">默认路由 0.0.0.0/0 dev tun0</text>
+                  <text x="308" y="117" fill="#94a3b8" font-size="10.5">MTU 1500 · AsyncFd 读写原包</text>
+
+                  <rect x="296" y="138" width="218" height="62" rx="8" fill="#141c2c" stroke="#38bdf8"/>
+                  <text x="308" y="158" fill="#38bdf8" font-size="12" font-weight="700">netstack-smoltcp (用户态栈)</text>
+                  <text x="308" y="175" fill="#94a3b8" font-size="10.5">IP 报文 ↔ 异步 TCP / UDP 流</text>
+                  <text x="308" y="190" fill="#94a3b8" font-size="10.5">无视 HTTP_PROXY 的程序照样接管</text>
+
+                  <rect x="296" y="214" width="218" height="94" rx="8" fill="#141c2c" stroke="#a78bfa"/>
+                  <text x="308" y="234" fill="#a78bfa" font-size="12" font-weight="700">Fake-DNS (10.200.0.1:53)</text>
+                  <text x="308" y="251" fill="#94a3b8" font-size="10.5">• A 记录分配 198.18.0.0/15</text>
+                  <text x="308" y="267" fill="#94a3b8" font-size="10.5">• AAAA/HTTPS 返回空 NOERROR</text>
+                  <text x="308" y="283" fill="#94a3b8" font-size="10.5">• 非 53 端口 UDP 静默丢弃</text>
+                  <text x="308" y="299" fill="#34d399" font-size="10.5">• TCP 反查 Fake-IP → 还原域名</text>
+
+                  <!-- Zone 3: Host Shared Egress Daemon -->
+                  <rect x="562" y="14" width="464" height="310" rx="12" fill="rgba(167,139,250,0.06)" stroke="#a78bfa" stroke-dasharray="5,4"/>
+                  <text x="576" y="36" fill="#a78bfa" font-size="12" font-weight="700">宿主机共享出口守护进程 (__net-daemon)</text>
+
+                  <rect x="578" y="54" width="212" height="128" rx="9" fill="#141c2c" stroke="#38bdf8"/>
+                  <text x="590" y="74" fill="#38bdf8" font-size="12" font-weight="700">Gate Proxy (Rust)</text>
+                  <text x="590" y="92" fill="#94a3b8" font-size="10.5">监听: shared-proxy.sock (0600)</text>
+                  <text x="590" y="108" fill="#94a3b8" font-size="10.5">协议: SOCKS5 + HTTP/CONNECT</text>
+                  <text x="590" y="124" fill="#34d399" font-size="10.5">① Kill-Switch 熔断检查</text>
+                  <text x="590" y="140" fill="#34d399" font-size="10.5">② 域名白名单 / 禁 IP 字面量</text>
+                  <text x="590" y="156" fill="#34d399" font-size="10.5">③ SharedDialer + 防私网 SSRF</text>
+                  <text x="590" y="172" fill="#64748b" font-size="10">日志: egress-YYYYMMDD.log</text>
+
+                  <rect x="816" y="54" width="194" height="128" rx="9" fill="#141c2c" stroke="#fbbf24"/>
+                  <text x="828" y="74" fill="#fbbf24" font-size="12" font-weight="700">Sidecar 独立代理内核</text>
+                  <text x="828" y="92" fill="#94a3b8" font-size="10.5">sing-box / mihomo / xray</text>
+                  <text x="828" y="108" fill="#94a3b8" font-size="10.5">入站: 127.0.0.1:&lt;ephemeral&gt;</text>
+                  <text x="828" y="124" fill="#fbbf24" font-size="10.5">• 剥离宿主机 TUN/面板</text>
+                  <text x="828" y="140" fill="#fbbf24" font-size="10.5">• 绑定物理网卡 IP (免Root)</text>
+                  <text x="828" y="156" fill="#fbbf24" font-size="10.5">• 绕过宿主机全局 TUN</text>
+                  <text x="828" y="172" fill="#34d399" font-size="10">支持热重启 (不动 tun0!)</text>
+
+                  <rect x="578" y="202" width="212" height="106" rx="9" fill="#141c2c" stroke="#f87171"/>
+                  <text x="590" y="222" fill="#f87171" font-size="12" font-weight="700">KillSwitch + Watchdog</text>
+                  <text x="590" y="239" fill="#94a3b8" font-size="10.5">• Linux AF_NETLINK 实时监听</text>
+                  <text x="590" y="255" fill="#94a3b8" font-size="10.5">• 过滤 docker/veth 噪声</text>
+                  <text x="590" y="271" fill="#94a3b8" font-size="10.5">• 定时探活 + 出口 IP 锁定</text>
+                  <text x="590" y="287" fill="#f87171" font-size="10.5">• oneshot 瞬间切断全部连接</text>
+
+                  <rect x="816" y="202" width="194" height="106" rx="9" fill="#141c2c" stroke="#64748b"/>
+                  <text x="828" y="222" fill="#e6edf7" font-size="12" font-weight="700">EgressManager &amp; RPC</text>
+                  <text x="828" y="239" fill="#94a3b8" font-size="10.5">daemon-ctl.sock (JSONL)</text>
+                  <text x="828" y="255" fill="#94a3b8" font-size="10.5">• sc net status / cut</text>
+                  <text x="828" y="271" fill="#94a3b8" font-size="10.5">• sc net resume / reload</text>
+                  <text x="828" y="287" fill="#34d399" font-size="10.5">• RwLock 原子替换 Dialer</text>
+
+                  <!-- Bottom Host Network & Internet -->
+                  <rect x="14" y="352" width="1012" height="100" rx="12" fill="#111827" stroke="#233047"/>
+                  <text x="30" y="376" fill="#94a3b8" font-size="12" font-weight="700">宿主机物理网络与公网出口（完全隔离，不受宿主机系统代理/全局 TUN 干扰）</text>
+
+                  <rect x="30" y="392" width="290" height="44" rx="8" fill="#141c2c" stroke="#33486b"/>
+                  <text x="44" y="412" fill="#e6edf7" font-size="11.5" font-weight="700">Linux Kernel Netlink (NETLINK_ROUTE)</text>
+                  <text x="44" y="428" fill="#94a3b8" font-size="10">网卡/IP/路由变动 → 毫秒级通知 Watchdog</text>
+
+                  <rect x="360" y="392" width="320" height="44" rx="8" fill="#141c2c" stroke="#33486b"/>
+                  <text x="374" y="412" fill="#e6edf7" font-size="11.5" font-weight="700">物理网卡直出 (eth0 / wlan0 via /proc/net/route)</text>
+                  <text x="374" y="428" fill="#94a3b8" font-size="10">bind 物理 IPv4 绕过宿主机全局 TUN 策略路由</text>
+
+                  <rect x="720" y="392" width="290" height="44" rx="8" fill="#141c2c" stroke="#34d399"/>
+                  <text x="734" y="412" fill="#34d399" font-size="11.5" font-weight="700">代理服务器 → api.anthropic.com / claude.ai</text>
+                  <text x="734" y="428" fill="#94a3b8" font-size="10">socks5h:// 远端解析，零宿主机 DNS 泄漏</text>
+
+                  <!-- Arrows -->
+                  <path d="M 235 106 L 294 95" stroke="#34d399" stroke-width="2" fill="none" marker-end="url(#arr-green)"/>
+                  <path d="M 235 225 L 294 106" stroke="#34d399" stroke-width="2" fill="none" marker-end="url(#arr-green)"/>
+                  <path d="M 405 124 L 405 136" stroke="#38bdf8" stroke-width="2" fill="none" marker-end="url(#arr-blue)"/>
+                  <path d="M 405 200 L 405 212" stroke="#38bdf8" stroke-width="2" fill="none" marker-end="url(#arr-blue)"/>
+                  <!-- smoltcp -> Gate UDS -->
+                  <path d="M 514 168 L 576 112" stroke="#38bdf8" stroke-width="2.2" fill="none" marker-end="url(#arr-blue)"/>
+                  <text x="515" y="130" fill="#38bdf8" font-size="9.5">SOCKS5</text>
+                  <text x="515" y="142" fill="#38bdf8" font-size="9.5">DOMAIN</text>
+                  <!-- Gate -> Sidecar -->
+                  <path d="M 790 118 L 814 118" stroke="#fbbf24" stroke-width="2.2" fill="none" marker-end="url(#arr-amber)"/>
+                  <!-- KillSwitch -> Gate -->
+                  <path d="M 684 202 L 684 184" stroke="#f87171" stroke-width="2" fill="none" marker-end="url(#arr-red)"/>
+                  <!-- EgressMgr -> Sidecar -->
+                  <path d="M 913 202 L 913 184" stroke="#34d399" stroke-width="1.8" stroke-dasharray="4,3" fill="none" marker-end="url(#arr-green)"/>
+                  <!-- Netlink -> Watchdog -->
+                  <path d="M 210 392 L 210 340 L 650 340 L 650 310" stroke="#f87171" stroke-width="1.8" stroke-dasharray="4,3" fill="none" marker-end="url(#arr-red)"/>
+                  <!-- Sidecar -> Physical NIC -> Internet -->
+                  <path d="M 960 182 L 960 338 L 520 338 L 520 390" stroke="#fbbf24" stroke-width="2" fill="none" marker-end="url(#arr-amber)"/>
+                  <path d="M 680 414 L 718 414" stroke="#34d399" stroke-width="2.2" fill="none" marker-end="url(#arr-green)"/>
+                </svg>
+              </div>
+              <div class="diagram-caption">
+                <span class="legend-item"><span class="dot" style="background:#34d399"></span>透明 L3 流量 / 出口放行</span>
+                <span class="legend-item"><span class="dot" style="background:#38bdf8"></span>用户态协议栈 &amp; Unix Socket</span>
+                <span class="legend-item"><span class="dot" style="background:#fbbf24"></span>独立 Sidecar 代理链</span>
+                <span class="legend-item"><span class="dot" style="background:#f87171"></span>Kill-Switch 熔断与 Netlink 监控</span>
+              </div>
+            </div>
+
+            <!-- Tab 2: Linux L7 Proxy -->
+            <div class="tab-panel" id="arch-linux-proxy">
+              <div class="diagram-box">
+                <svg viewBox="0 0 980 280" xmlns="http://www.w3.org/2000/svg" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+                  <defs>
+                    <marker id="arr2-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+                    </marker>
+                    <marker id="arr2-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+                    </marker>
+                  </defs>
+
+                  <rect x="16" y="20" width="430" height="236" rx="12" fill="rgba(56,189,248,0.06)" stroke="#38bdf8" stroke-dasharray="5,4"/>
+                  <text x="32" y="44" fill="#38bdf8" font-size="12" font-weight="700">Linux bwrap (--unshare-all 含独立空 netns，无外网网卡)</text>
+
+                  <rect x="34" y="66" width="180" height="164" rx="9" fill="#141c2c" stroke="#33486b"/>
+                  <text x="46" y="88" fill="#e6edf7" font-size="12" font-weight="700">Claude Code 进程</text>
+                  <text x="46" y="108" fill="#94a3b8" font-size="10.5">HTTP_PROXY / HTTPS_PROXY</text>
+                  <text x="46" y="124" fill="#38bdf8" font-size="10.5">→ http://127.0.0.1:&lt;P&gt;</text>
+                  <text x="46" y="144" fill="#94a3b8" font-size="10.5">ALL_PROXY</text>
+                  <text x="46" y="160" fill="#38bdf8" font-size="10.5">→ socks5h://127.0.0.1:&lt;P&gt;</text>
+                  <text x="46" y="186" fill="#f87171" font-size="10.5">外网直连: ENETUNREACH</text>
+                  <text x="46" y="204" fill="#64748b" font-size="10">无默认路由、无网卡</text>
+
+                  <rect x="246" y="66" width="182" height="164" rx="9" fill="#141c2c" stroke="#34d399"/>
+                  <text x="258" y="88" fill="#34d399" font-size="12" font-weight="700">__sandbox-exec Relay</text>
+                  <text x="258" y="108" fill="#94a3b8" font-size="10.5">内置 Rust 异步中继</text>
+                  <text x="258" y="124" fill="#34d399" font-size="10.5">零外部 socat 依赖!</text>
+                  <text x="258" y="146" fill="#94a3b8" font-size="10.5">监听: 127.0.0.1:&lt;P&gt;</text>
+                  <text x="258" y="164" fill="#94a3b8" font-size="10.5">转发: /run/sandbox-claude</text>
+                  <text x="258" y="180" fill="#38bdf8" font-size="10.5">      /proxy.sock</text>
+                  <text x="258" y="204" fill="#64748b" font-size="10">tokio::io::copy_bidirectional</text>
+
+                  <rect x="492" y="20" width="470" height="236" rx="12" fill="rgba(167,139,250,0.06)" stroke="#a78bfa" stroke-dasharray="5,4"/>
+                  <text x="508" y="44" fill="#a78bfa" font-size="12" font-weight="700">宿主机进程空间（UDS 跨越 Network Namespace 边界）</text>
+
+                  <rect x="512" y="66" width="205" height="164" rx="9" fill="#141c2c" stroke="#38bdf8"/>
+                  <text x="524" y="88" fill="#38bdf8" font-size="12" font-weight="700">Gate Proxy (UDS)</text>
+                  <text x="524" y="108" fill="#94a3b8" font-size="10.5">bind-mount 到沙盒内的</text>
+                  <text x="524" y="124" fill="#38bdf8" font-size="10.5">proxy-&lt;pid&gt;.sock (0600)</text>
+                  <text x="524" y="148" fill="#94a3b8" font-size="10.5">• 域名白名单 + 防 SSRF</text>
+                  <text x="524" y="166" fill="#94a3b8" font-size="10.5">• Kill-Switch 实时熔断</text>
+                  <text x="524" y="184" fill="#94a3b8" font-size="10.5">• HTTP/CONNECT + SOCKS5</text>
+
+                  <rect x="746" y="66" width="198" height="164" rx="9" fill="#141c2c" stroke="#fbbf24"/>
+                  <text x="758" y="88" fill="#fbbf24" font-size="12" font-weight="700">Sidecar / Upstream</text>
+                  <text x="758" y="110" fill="#94a3b8" font-size="10.5">独立代理内核或指定</text>
+                  <text x="758" y="126" fill="#94a3b8" font-size="10.5">socks5h:// / http:// 上游</text>
+                  <text x="758" y="152" fill="#34d399" font-size="10.5">→ 远端目标服务</text>
+                  <text x="758" y="180" fill="#64748b" font-size="10">注：默认启动门禁要求</text>
+                  <text x="758" y="196" fill="#64748b" font-size="10">stack="tun"，proxy 仅用于</text>
+                  <text x="758" y="212" fill="#64748b" font-size="10">浏览器回调或特殊场景</text>
+
+                  <path d="M 214 148 L 244 148" stroke="#38bdf8" stroke-width="2.2" fill="none" marker-end="url(#arr2-blue)"/>
+                  <path d="M 428 148 L 510 148" stroke="#38bdf8" stroke-width="2.2" fill="none" marker-end="url(#arr2-blue)"/>
+                  <text x="444" y="138" fill="#38bdf8" font-size="10">UDS 跨 ns</text>
+                  <path d="M 717 148 L 744 148" stroke="#fbbf24" stroke-width="2.2" fill="none" marker-end="url(#arr2-amber)"/>
+                </svg>
+              </div>
+              <div class="callout">
+                <strong>Unix Domain Socket 跨命名空间原理</strong>：Linux <code>bwrap --unshare-net</code> 将沙盒的网络栈彻底清空（只有 <code>lo</code>），但 <strong>文件系统路径型 Unix Socket</strong> 属于 Mount 命名空间而非 Network 命名空间。因此只需将宿主机 Gate 监听的 <code>proxy.sock</code> bind-mount 进沙盒，内置的 <code>__sandbox-exec</code> 把本地 TCP <code>127.0.0.1:&lt;port&gt;</code> 桥接到该 UDS，即可在零网络直连能力下实现受控代理。
+              </div>
+            </div>
+
+            <!-- Tab 3: macOS Seatbelt -->
+            <div class="tab-panel" id="arch-macos">
+              <div class="diagram-box">
+                <svg viewBox="0 0 980 290" xmlns="http://www.w3.org/2000/svg" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+                  <defs>
+                    <marker id="arr3-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+                    </marker>
+                    <marker id="arr3-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+                    </marker>
+                    <marker id="arr3-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                      <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171"/>
+                    </marker>
+                  </defs>
+
+                  <rect x="16" y="20" width="350" height="248" rx="12" fill="rgba(167,139,250,0.07)" stroke="#a78bfa" stroke-dasharray="5,4"/>
+                  <text x="32" y="44" fill="#a78bfa" font-size="12" font-weight="700">macOS /usr/bin/sandbox-exec (Seatbelt SBPL)</text>
+
+                  <rect x="34" y="62" width="314" height="188" rx="9" fill="#141c2c" stroke="#33486b"/>
+                  <text x="48" y="84" fill="#e6edf7" font-size="12" font-weight="700">Claude Code 进程 (env_clear)</text>
+                  <text x="48" y="104" fill="#f87171" font-size="10.5">• (deny default) / (deny network*)</text>
+                  <text x="48" y="121" fill="#f87171" font-size="10.5">• (deny file-read* write* $HOME)</text>
+                  <text x="48" y="138" fill="#f87171" font-size="10.5">• 阻断 SecurityServer / securityd.xpc</text>
+                  <text x="48" y="155" fill="#34d399" font-size="10.5">• 仅放行 sandbox_home 与 workspace RW</text>
+                  <text x="48" y="172" fill="#34d399" font-size="10.5">• .git/hooks 显式 (deny file-write*)</text>
+                  <text x="48" y="192" fill="#38bdf8" font-size="10.5">• 唯一网络出口:</text>
+                  <text x="48" y="208" fill="#38bdf8" font-size="10.5">  (allow network-outbound localhost:&lt;P&gt;)</text>
+                  <text x="48" y="226" fill="#fbbf24" font-size="10.5">• 携带 24 位随机 Token 鉴权凭证</text>
+
+                  <rect x="414" y="20" width="550" height="248" rx="12" fill="rgba(56,189,248,0.06)" stroke="#38bdf8" stroke-dasharray="5,4"/>
+                  <text x="430" y="44" fill="#38bdf8" font-size="12" font-weight="700">macOS 共享出口守护进程 (__net-daemon)</text>
+
+                  <rect x="432" y="62" width="236" height="122" rx="9" fill="#141c2c" stroke="#38bdf8"/>
+                  <text x="444" y="84" fill="#38bdf8" font-size="12" font-weight="700">Gate TCP Proxy (127.0.0.1:&lt;P&gt;)</text>
+                  <text x="444" y="104" fill="#fbbf24" font-size="10.5">• 强制验证 24 位随机会话 Token</text>
+                  <text x="444" y="120" fill="#94a3b8" font-size="10.5">  HTTP Basic / SOCKS5 RFC 1929</text>
+                  <text x="444" y="138" fill="#94a3b8" font-size="10.5">  (防止宿主机其他进程蹭代理)</text>
+                  <text x="444" y="156" fill="#34d399" font-size="10.5">• 域名白名单 + 防 SSRF + 熔断</text>
+
+                  <rect x="698" y="62" width="248" height="122" rx="9" fill="#141c2c" stroke="#fbbf24"/>
+                  <text x="710" y="84" fill="#fbbf24" font-size="12" font-weight="700">Sidecar / Upstream</text>
+                  <text x="710" y="104" fill="#94a3b8" font-size="10.5">sing-box / mihomo / xray</text>
+                  <text x="710" y="122" fill="#fbbf24" font-size="10.5">• 绑定 en0..en9 物理接口 IP</text>
+                  <text x="710" y="138" fill="#fbbf24" font-size="10.5">• IP_BOUND_IF (免 Root) 绕过 utun</text>
+                  <text x="710" y="158" fill="#34d399" font-size="10.5">→ 代理出站到公网目标</text>
+
+                  <rect x="432" y="198" width="514" height="54" rx="9" fill="#141c2c" stroke="#f87171"/>
+                  <text x="446" y="220" fill="#f87171" font-size="12" font-weight="700">macOS Watchdog (BSD PF_ROUTE 原始路由套接字)</text>
+                  <text x="446" y="238" fill="#94a3b8" font-size="10.5">监听 RTM_ADD / DELETE / CHANGE / NEWADDR / DELADDR / IFINFO → 毫秒级触发 Kill-Switch</text>
+
+                  <path d="M 348 144 L 430 124" stroke="#38bdf8" stroke-width="2.2" fill="none" marker-end="url(#arr3-blue)"/>
+                  <text x="366" y="124" fill="#38bdf8" font-size="9.5">Token</text>
+                  <path d="M 668 124 L 696 124" stroke="#fbbf24" stroke-width="2.2" fill="none" marker-end="url(#arr3-amber)"/>
+                  <path d="M 550 198 L 550 186" stroke="#f87171" stroke-width="2" fill="none" marker-end="url(#arr3-red)"/>
+                </svg>
+              </div>
+              <div class="callout green">
+                <strong>为什么 macOS 自动切为双协议 Gate？</strong> macOS 内核没有 Linux unprivileged user+net namespace，因此 <code>daemon.rs</code> 在非 Linux 平台自动将 <code>stack = "tun"</code> 映射为隔离双协议 Gate（HTTP/CONNECT + SOCKS5），配合 Seatbelt <code>(deny network*)</code> 仅放行带 24 位随机口令的 <code>localhost:&lt;port&gt;</code>，实现同等强度的零直连隔离。
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 02 Lifecycle -->
+        <section id="lifecycle">
+          <div class="sec-head">
+            <span class="sec-num">02</span>
+            <h2>完整启动与请求全链路（点击各阶段查看细节）</h2>
+            <span class="sec-sub">main.rs · daemon.rs · probe.rs · sandbox/linux.rs</span>
+          </div>
+
+          <div class="stepper" id="lifecycleStepper">
+            <div class="step-list">
+              <button class="step-btn active" data-step="0">
+                <span class="step-idx">1</span>
+                <div>
+                  <div class="step-title">命令分发与单线程 Fast Path</div>
+                  <div class="step-sub">main() · before Tokio</div>
+                </div>
+              </button>
+              <button class="step-btn" data-step="1">
+                <span class="step-idx">2</span>
+                <div>
+                  <div class="step-title">配置加载、多账号选号与快照</div>
+                  <div class="step-sub">config.rs · account.rs</div>
+                </div>
+              </button>
+              <button class="step-btn" data-step="2">
+                <span class="step-idx">3</span>
+                <div>
+                  <div class="step-title">Fail-Closed 启动门禁检查</div>
+                  <div class="step-sub">validate_tun_configured()</div>
+                </div>
+              </button>
+              <button class="step-btn" data-step="3">
+                <span class="step-idx">4</span>
+                <div>
+                  <div class="step-title">拉起 / 复用共享出口守护进程</div>
+                  <div class="step-sub">ensure_shared_daemon()</div>
+                </div>
+              </button>
+              <button class="step-btn" data-step="4">
+                <span class="step-idx">5</span>
+                <div>
+                  <div class="step-title">端到端 TLS 预检（__tun-probe）</div>
+                  <div class="step-sub">probe.rs · ServerHello</div>
+                </div>
+              </button>
+              <button class="step-btn" data-step="5">
+                <span class="step-idx">6</span>
+                <div>
+                  <div class="step-title">setns() 进入 netns 并启动沙盒</div>
+                  <div class="step-sub">bwrap / sandbox-exec</div>
+                </div>
+              </button>
+              <button class="step-btn" data-step="6">
+                <span class="step-idx">7</span>
+                <div>
+                  <div class="step-title">会话退出清理与账号自动对账</div>
+                  <div class="step-sub">reconcile_post_session_auth()</div>
+                </div>
+              </button>
+            </div>
+
+            <div class="step-detail" id="stepDetail">
+              <!-- Populated by JS -->
+            </div>
+          </div>
+        </section>
+
+        <!-- 03 Rootless TUN -->
+        <section id="tun-stack">
+          <div class="sec-head">
+            <span class="sec-num">03</span>
+            <h2>深度剖析：Linux 免 Root 共享 <code>tun0</code> 与用户态协议栈</h2>
+            <span class="sec-sub">src/tun_net.rs</span>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <h3>🔓 为什么能“免 Root 创建网卡且宿主机零可见”？</h3>
+              <p>
+                Linux 内核允许非特权用户在 <strong>单线程状态</strong> 下调用 <code>unshare(CLONE_NEWUSER | CLONE_NEWNET)</code>
+                同时创建一个全新的 User Namespace 和 Network Namespace。
+              </p>
+              <pre><span class="c">// 1. 必须在 Tokio 启动任何工作线程前执行（main.rs Fast Path）</span>
+<span class="k">prctl</span>(PR_SET_PDEATHSIG, SIGTERM);
+<span class="k">unshare</span>(CLONE_NEWUSER | CLONE_NEWNET);
+
+<span class="c">// 2. 将私有 userns 内的 UID/GID 0 映射到宿主机当前普通用户</span>
+write(<span class="s">"/proc/self/setgroups"</span>, <span class="s">"deny"</span>);
+write(<span class="s">"/proc/self/uid_map"</span>,  <span class="s">"0 &lt;real_uid&gt; 1\n"</span>);
+write(<span class="s">"/proc/self/gid_map"</span>,  <span class="s">"0 &lt;real_gid&gt; 1\n"</span>);
+
+<span class="c">// 3. 此时仅在该私有 netns 内拥有 CAP_NET_ADMIN（对宿主机 0 权限！）</span>
+fd = open(<span class="s">"/dev/net/tun"</span>, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+ioctl(fd, TUNSETIFF, { name: <span class="s">"tun0"</span>, flags: IFF_TUN | IFF_NO_PI });
+
+<span class="c">// 4. 纯 AF_INET ioctl 配置（无需外部 ip/ifconfig 命令）</span>
+SIOCSIFFLAGS(lo, UP) → SIOCSIFADDR(tun0, <span class="v">10.200.0.2/24</span>)
+SIOCSIFMTU(tun0, <span class="v">1500</span>) → SIOCSIFFLAGS(tun0, UP)
+SIOCADDRT(<span class="v">0.0.0.0/0 dev tun0</span>)</pre>
+              <div class="callout green">
+                <strong>多沙盒零开销共享</strong>：守护进程常驻一个 <code>__tun-holder</code> 子进程持有该 netns；每个新 <code>sc</code> 窗口在 <code>fork()</code> 后的 <code>pre_exec</code> 钩子中执行 <code>setns(/proc/&lt;holder_pid&gt;/ns/user)</code> 和 <code>setns(/proc/&lt;holder_pid&gt;/ns/net)</code>，随后 <code>bwrap --unshare-all --share-net --uid real --gid real --cap-drop ALL</code> 立刻剥夺所有特权并隔离 Mount/PID/IPC/UTS。
+              </div>
+            </div>
+
+            <div class="card">
+              <h3>⚡ 四个 Tokio 异步数据泵（Data Pumps）</h3>
+              <p>
+                私有 netns 就绪后，<code>__tun-holder</code> 启动 Tokio 运行时与 <code>netstack-smoltcp</code> 用户态 TCP/IP 协议栈，
+                驱动四个并发异步任务将原始 L3 IP 报文转化为带原始域名的 L7 代理连接：
+              </p>
+              <div class="pump-grid">
+                <div class="pump">
+                  <span class="pump-tag" style="background:var(--accent-soft);color:var(--accent);">PUMP 1 · rx_task</span>
+                  <div style="font-weight:700;font-size:13.5px;margin-bottom:4px;">TUN fd → smoltcp</div>
+                  <div style="font-size:12.5px;color:var(--text-muted);">将 <code>tun0</code> 文件描述符包装为 <code>tokio::io::unix::AsyncFd</code>，非阻塞读出沙盒发出的原始 IPv4 报文喂给 <code>smoltcp</code>。</div>
+                </div>
+                <div class="pump">
+                  <span class="pump-tag" style="background:var(--green-soft);color:var(--green);">PUMP 2 · tx_task</span>
+                  <div style="font-weight:700;font-size:13.5px;margin-bottom:4px;">smoltcp → TUN fd</div>
+                  <div style="font-size:12.5px;color:var(--text-muted);">将用户态协议栈封装好的回包（DNS 应答、TCP SYN-ACK / 数据段）写回 <code>tun0</code> 注入沙盒内核协议栈。</div>
+                </div>
+                <div class="pump">
+                  <span class="pump-tag" style="background:var(--purple-soft);color:var(--purple);">PUMP 3 · dns_task</span>
+                  <div style="font-weight:700;font-size:13.5px;margin-bottom:4px;">内置 RFC 1035 Fake-DNS</div>
+                  <div style="font-size:12.5px;color:var(--text-muted);">仅响应 <code>UDP:53</code>（其余 UDP 静默丢弃 Fail-Closed）。A 记录从 <code>198.18.0.0/15</code> 分配 Fake-IP（TTL 60s）；AAAA/HTTPS 返回空 <code>NOERROR</code> 促使客户端立即走 IPv4 Fake-IP。</div>
+                </div>
+                <div class="pump">
+                  <span class="pump-tag" style="background:var(--amber-soft);color:var(--amber);">PUMP 4 · tcp_task</span>
+                  <div style="font-weight:700;font-size:13.5px;margin-bottom:4px;">TCP → Gate Unix Socket</div>
+                  <div style="font-size:12.5px;color:var(--text-muted);">拦截所有出站 TCP 连接，查 <code>FakeDnsTable</code> 将 <code>198.18.x.x</code> 还原为真实域名，以 <code>SOCKS5 ATYP=DOMAINNAME</code> 拨号宿主机 <code>shared-proxy.sock</code>。</div>
+                </div>
+              </div>
+              <div class="callout amber" style="margin-top:12px;">
+                <strong>为什么一定要 Fake-DNS？</strong> L3 TUN 收到的是目标 IP 而非域名。如果让沙盒做真实 DNS 解析，Gate 就只能看到 IP 无法做域名白名单校验。通过 Fake-DNS 建立 <code>域名 ↔ 198.18.x.x</code> 双向映射，既保留了透明 L3 拦截能力，又 100% 恢复了完整域名给 Gate 审计与 Sidecar 远端解析。
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 04 OS Sandbox -->
+        <section id="os-sandbox">
+          <div class="sec-head">
+            <span class="sec-num">04</span>
+            <h2>OS 原生沙盒隔离：文件系统、进程与环境变量</h2>
+            <span class="sec-sub">src/sandbox/mod.rs · linux.rs · macos.rs · claude_bin.rs</span>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:17%">隔离维度</th>
+                  <th style="width:41.5%">Linux（<code>bubblewrap</code> / <code>bwrap</code>）</th>
+                  <th style="width:41.5%">macOS（<code>/usr/bin/sandbox-exec</code> Seatbelt）</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>内核隔离边界</strong></td>
+                  <td><code>--unshare-all</code> 隔离 Mount / PID / IPC / UTS / User（Proxy 模式连 Net 也隔离；TUN 模式 <code>--share-net</code> 加入私有 <code>tun0</code> netns）；<code>--die-with-parent</code>；<code>--cap-drop ALL</code> 零 Capabilities。</td>
+                  <td>每次启动动态生成临时 <code>seatbelt-&lt;pid&gt;.sb</code>（退出即删），默认策略 <code>(deny default)</code>，按白名单精确放行系统调用、路径与端口。</td>
+                </tr>
+                <tr>
+                  <td><strong>宿主机 <code>$HOME</code> 防护</strong></td>
+                  <td>用空 <code>--tmpfs /home</code> 覆盖整个宿主机 <code>/home</code>，再将隔离家目录 <code>--bind</code> 到 <code>/home/sandbox</code>。宿主机 <code>~/.ssh</code>、<code>~/.aws</code>、<code>~/.claude</code> 及其他代码仓完全不可见。</td>
+                  <td><code>(deny file-read* file-write* (subpath "$HOME"))</code> 整棵阻断宿主机家目录，仅对允许路径的祖先目录授予 <code>file-read-metadata</code>（可 <code>stat</code> 遍历但禁止列目录）。</td>
+                </tr>
+                <tr>
+                  <td><strong>系统凭据 / Keychain</strong></td>
+                  <td>宿主机 <code>/etc</code> 只读挂载（保留 SSL 根证书与基础配置），TUN 模式下精确覆写 <code>/etc/resolv.conf</code>（兼容 <code>systemd-resolved</code> 软链目标）。</td>
+                  <td>显式阻断 <code>com.apple.SecurityServer</code> 与 <code>com.apple.securityd.xpc</code> Mach 服务，彻底防止访问宿主机登录 Keychain，迫使 Claude Code 使用隔离 <code>.credentials.json</code>。</td>
+                </tr>
+                <tr>
+                  <td><strong>工作目录与防逃逸</strong></td>
+                  <td>当前工作区按宿主机<strong>原路径</strong> <code>--bind</code> 读写挂载；<code>.git/hooks</code> 二次 <code>--ro-bind</code> 只读防恶意 Git Hook 逃逸；<code>deny_workspace_paths</code> 文件映射 <code>/dev/null</code>、目录覆写空 <code>--tmpfs</code>。</td>
+                  <td>允许 <code>(subpath workspace)</code> 读写，随后用更靠后的规则覆盖：<code>(deny file-write* (subpath ".git/hooks"))</code> 以及对 <code>deny_workspace_paths</code> 执行 <code>(deny file-read* file-write*)</code>。</td>
+                </tr>
+                <tr>
+                  <td><strong>工具链只读暴露</strong></td>
+                  <td colspan="2">
+                    <code>discover_user_toolchains()</code> 自动探测宿主机常见开发工具目录（<code>.cargo/bin</code>、<code>.rustup</code>、<code>.local/share/pnpm</code>、<code>fnm</code>、<code>.nvm</code>、<code>.pyenv</code>、<code>.local/share/uv</code>、<code>.volta</code>、<code>go/bin</code>、<code>mise</code>/<code>asdf</code>/<code>conda</code>/<code>rbenv</code>）并以<strong>只读</strong>方式挂载，同时跳过 <code>~/.npmrc</code>、<code>~/.cargo/credentials.toml</code> 等凭据文件；Claude 二进制本身（含 npm 全局安装时的 <code>node_modules</code>）同样只读挂载。
+                  </td>
+                </tr>
+                <tr>
+                  <td><strong>环境变量清洗</strong></td>
+                  <td colspan="2">
+                    先 <code>--clearenv</code> / <code>env_clear()</code> 清空全部宿主机环境，仅保留安全终端/区域变量（<code>TERM</code>, <code>COLORTERM</code>, <code>LANG</code>, <code>LC_*</code>, <code>TZ</code>）与 <code>env.passthrough</code> 白名单；强制覆写 <code>HOME</code>、<code>USER=sandbox</code>、<code>CLAUDE_CONFIG_DIR</code>、<code>XDG_*</code>、<code>TMPDIR</code> 及 <code>NPM/PIP/UV/GO</code> 缓存路径至隔离家目录；注入 <code>DISABLE_AUTOUPDATER=1</code> 与 <code>BROWSER=none</code>（触发原生粘贴码 OAuth）；<strong>强制剔除一切宿主机代理环境变量</strong>。
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 05 Sidecar -->
+        <section id="sidecar">
+          <div class="sec-head">
+            <span class="sec-num">05</span>
+            <h2>独立 Sidecar 代理内核：自动净化与绕过宿主机 TUN</h2>
+            <span class="sec-sub">src/sidecar.rs</span>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <h3>🧹 最小化提取净化器（<code>sanitize_config = true</code>）</h3>
+              <p>
+                直接拿 v2rayN / Clash Verge / Hiddify 导出的完整配置文件运行 Sidecar，常常会因为宿主机端口冲突、
+                <code>cache.db</code> 文件锁、抢占宿主机 TUN 路由、或缺少 <code>geosite/geoip</code> 数据库而启动失败。
+                <code>sidecar.rs</code> 采用 <strong>最小化提取重构策略</strong>（支持 JSONC 注释剥离）：
+              </p>
+              <ul class="step-points">
+                <li><strong>自动识别引擎</strong>：检查 JSON/YAML 字段（<code>outbounds[].type</code> → <code>sing-box</code>；<code>outbounds[].protocol</code>/<code>routing</code> → <code>xray</code>；<code>proxies</code>/<code>proxy-groups</code> → <code>mihomo</code>/<code>clash</code>）。</li>
+                <li><strong>彻底剥离宿主机冲突项</strong>：丢弃原 <code>inbounds</code>、控制面板 API、宿主机 TUN 与局域网监听（<code>allow-lan: false</code>）。</li>
+                <li><strong>智能识别落地出站（含链式代理）</strong>：自动分析 <code>detour</code>（sing-box）、<code>dialer-proxy</code>（mihomo）、<code>dialerProxy</code>/<code>proxySettings.tag</code>（xray），哪怕多跳链式代理也能精准定位最终落地节点。</li>
+                <li><strong>注入随机临时入站</strong>：向内核申请空闲端口 <code>127.0.0.1:&lt;ephemeral&gt;</code>（SOCKS5），以 <code>0600</code> 权限写入临时净化配置，清除 Sidecar 进程代理环境变量防止代理回环，并设置 <code>PR_SET_PDEATHSIG</code> 随父进程退出。</li>
+              </ul>
+            </div>
+
+            <div class="card">
+              <h3>🛡️ 零 Root 绕过宿主机全局 TUN（<code>bypass_host_tun = true</code>）</h3>
+              <p>
+                如果宿主机本身开着全局代理 TUN（如 Linux <code>singbox_tun</code> 创建了策略路由 <code>from 0.0.0.0 iif lo lookup 2022</code>），
+                沙盒专属 Sidecar 发起的外连如果没有绑定源地址，会被宿主机 TUN 劫持导致流量套娃甚至断流。
+              </p>
+              <pre><span class="c">// detect_host_physical_ipv4(): 跳过 tun/tap/utun/singbox/mihomo/clash/wg/docker/veth/lo</span>
+Linux: 读取 <span class="s">/proc/net/route</span>（内核 <span class="v">main</span> 路由表，天然绕过策略表）
+       → 找出 metric 最小的物理默认路由网卡（如 eth0 / wlan0）的 IPv4
+macOS: 遍历 <span class="s">getifaddrs()</span> 优先匹配物理接口 <span class="v">en0 .. en9</span>
+
+<span class="c">// 按引擎自动注入到非链式根出站（零 root 权限！）</span>
+• sing-box → <span class="k">"inet4_bind_address"</span>: <span class="s">"&lt;物理网卡IP&gt;"</span>
+• xray     → <span class="k">"sendThrough"</span>:        <span class="s">"&lt;物理网卡IP&gt;"</span>
+• mihomo   → <span class="k">"interface-name"</span>:     <span class="s">"en0"</span> <span class="c">(macOS IP_BOUND_IF 免 Root)</span></pre>
+              <div class="callout">
+                <strong>效果</strong>：宿主机爱怎么切代理、开全局 TUN 或关代理，沙盒的 Sidecar 始终走物理网卡直连自己的独立代理服务器，两条网络链路 100% 物理级解耦。
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 06 Gate Proxy + Interactive Simulator -->
+        <section id="gate-proxy">
+          <div class="sec-head">
+            <span class="sec-num">06</span>
+            <h2>Gate 双协议代理与四道安全关卡（交互模拟器）</h2>
+            <span class="sec-sub">src/proxy.rs · src/upstream.rs</span>
+          </div>
+
+          <div class="card">
+            <h3>🔀 单端口双协议自动识别 + 四道安全校验</h3>
+            <p>
+              Gate 在同一监听套接字（Linux <code>shared-proxy.sock</code> 或 macOS <code>127.0.0.1:&lt;port&gt;</code>）上通过
+              <code>BufReader::fill_buf()</code> 探测首字节：若为 <code>0x05</code> 进入 <strong>SOCKS5</strong> 处理流程，
+              否则进入 <strong>HTTP / HTTP CONNECT</strong> 处理流程。每条连接必须依次通过四道关卡，并写入每日滚动审计日志 <code>egress-YYYYMMDD.log</code>。
+            </p>
+
+            <!-- Interactive Gate Policy Simulator -->
+            <div class="sim-box">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
+                <strong style="font-size:14.5px;">🧪 Gate 安全策略实时模拟器</strong>
+                <span class="badge accent">基于 src/proxy.rs &amp; src/upstream.rs 真实判定逻辑</span>
+              </div>
+
+              <div class="sim-controls">
+                <div class="field">
+                  <label>目标 Host（域名或 IP 字面量）</label>
+                  <input type="text" id="simHost" value="api.anthropic.com" placeholder="例如 api.anthropic.com 或 169.254.169.254" />
+                </div>
+                <div class="field">
+                  <label>network.mode</label>
+                  <select id="simMode">
+                    <option value="strict" selected>strict（最安全）</option>
+                    <option value="dev">dev（含开发源）</option>
+                    <option value="open">open（放行域名）</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Kill-Switch 状态</label>
+                  <select id="simKs">
+                    <option value="active" selected>Active（正常放行）</option>
+                    <option value="tripped">Tripped（已熔断）</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>block_private_ips / allow_ip</label>
+                  <select id="simIpRule">
+                    <option value="default" selected>禁私网 + 禁IP字面量</option>
+                    <option value="allow_lit">禁私网 + 允IP字面量</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="sim-presets">
+                <span style="font-size:12px;color:var(--text-dim);align-self:center;">快捷测试：</span>
+                <button class="chip" data-host="api.anthropic.com">api.anthropic.com</button>
+                <button class="chip" data-host="sub.claude.ai">sub.claude.ai</button>
+                <button class="chip" data-host="evilclaude.ai">evilclaude.ai（伪装后缀）</button>
+                <button class="chip" data-host="registry.npmjs.org">registry.npmjs.org</button>
+                <button class="chip" data-host="proxy.golang.org">proxy.golang.org（仅 dev/open）</button>
+                <button class="chip" data-host="evil.example.com">evil.example.com</button>
+                <button class="chip" data-host="169.254.169.254">169.254.169.254（云元数据）</button>
+                <button class="chip" data-host="192.168.1.1">192.168.1.1（内网）</button>
+                <button class="chip" data-host="1.1.1.1">1.1.1.1（公网IP）</button>
+              </div>
+
+              <div class="sim-pipeline" id="simPipeline"></div>
+              <div class="sim-verdict" id="simVerdict"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 07 KillSwitch & Watchdog -->
+        <section id="killswitch">
+          <div class="sec-head">
+            <span class="sec-num">07</span>
+            <h2>Watchdog、Fail-Closed 熔断器与无损热自愈</h2>
+            <span class="sec-sub">src/killswitch.rs · src/watchdog.rs · src/daemon.rs</span>
+          </div>
+
+          <div class="card">
+            <h3>🔄 状态机与“只断网、不杀进程、不动 <code>tun0</code>”设计</h3>
+            <div class="diagram-box" style="margin-bottom:16px;">
+              <svg viewBox="0 0 980 230" xmlns="http://www.w3.org/2000/svg" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">
+                <defs>
+                  <marker id="arr4-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"/>
+                  </marker>
+                  <marker id="arr4-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171"/>
+                  </marker>
+                  <marker id="arr4-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24"/>
+                  </marker>
+                </defs>
+
+                <!-- Arming -->
+                <rect x="20" y="64" width="185" height="92" rx="11" fill="#141c2c" stroke="#fbbf24" stroke-width="2"/>
+                <text x="112" y="92" text-anchor="middle" fill="#fbbf24" font-size="14" font-weight="700">Arming</text>
+                <text x="112" y="114" text-anchor="middle" fill="#94a3b8" font-size="10.5">启动初始验证</text>
+                <text x="112" y="132" text-anchor="middle" fill="#94a3b8" font-size="10">探活上游 / 锁定出口 IP</text>
+
+                <!-- Active -->
+                <rect x="330" y="54" width="235" height="112" rx="11" fill="rgba(52,211,153,0.1)" stroke="#34d399" stroke-width="2.2"/>
+                <text x="447" y="84" text-anchor="middle" fill="#34d399" font-size="15" font-weight="700">Active (正常联网)</text>
+                <text x="447" y="106" text-anchor="middle" fill="#e6edf7" font-size="10.5">每条连接注册 oneshot::Sender</text>
+                <text x="447" y="124" text-anchor="middle" fill="#94a3b8" font-size="10">Netlink / PF_ROUTE 持续监听</text>
+                <text x="447" y="142" text-anchor="middle" fill="#94a3b8" font-size="10">定时探活 + Sidecar 存活 + IP 防漂移</text>
+
+                <!-- Tripped -->
+                <rect x="705" y="54" width="255" height="112" rx="11" fill="rgba(248,113,113,0.12)" stroke="#f87171" stroke-width="2.2"/>
+                <text x="832" y="84" text-anchor="middle" fill="#f87171" font-size="15" font-weight="700">Tripped (紧急熔断)</text>
+                <text x="832" y="106" text-anchor="middle" fill="#e6edf7" font-size="10.5">drain() 并广播全部 oneshot</text>
+                <text x="832" y="124" text-anchor="middle" fill="#f87171" font-size="10">毫秒级掐断所有活跃连接 + 拒新连接</text>
+                <text x="832" y="142" text-anchor="middle" fill="#34d399" font-size="10">Claude 进程 &amp; tun0 保持存活！</text>
+
+                <!-- Transitions -->
+                <path d="M 205 110 L 328 110" stroke="#34d399" stroke-width="2.2" fill="none" marker-end="url(#arr4-green)"/>
+                <text x="266" y="101" text-anchor="middle" fill="#34d399" font-size="10.5">arm_ok()</text>
+
+                <path d="M 112 156 L 112 204 L 832 204 L 832 168" stroke="#f87171" stroke-width="1.8" stroke-dasharray="5,4" fill="none" marker-end="url(#arr4-red)"/>
+                <text x="472" y="196" text-anchor="middle" fill="#f87171" font-size="10">初始探活或出口 IP 锁定失败 → Fail-Closed 直接熔断</text>
+
+                <!-- Active -> Tripped -->
+                <path d="M 565 86 L 703 86" stroke="#f87171" stroke-width="2.2" fill="none" marker-end="url(#arr4-red)"/>
+                <text x="634" y="64" text-anchor="middle" fill="#f87171" font-size="10">trip() 触发条件:</text>
+                <text x="634" y="78" text-anchor="middle" fill="#94a3b8" font-size="9.5">宿主机切网 / 探活连败 / 崩 / 漂移 / cut</text>
+
+                <!-- Tripped -> Active -->
+                <path d="M 705 138 L 567 138" stroke="#fbbf24" stroke-width="2.2" fill="none" marker-end="url(#arr4-amber)"/>
+                <text x="636" y="156" text-anchor="middle" fill="#fbbf24" font-size="10">resume(): 冷却5s + 探活通过</text>
+                <text x="636" y="170" text-anchor="middle" fill="#94a3b8" font-size="9.5">(必要时热重启 Sidecar 换新端口)</text>
+              </svg>
+            </div>
+
+            <div class="grid-3">
+              <div class="pump">
+                <div style="font-weight:700;color:var(--red);margin-bottom:6px;">⚡ 瞬时掐断实现（零僵死连接）</div>
+                <div style="font-size:12.8px;color:var(--text-muted);">
+                  Gate 在建立每条代理连接前调用 <code>killswitch.register_conn()</code> 获取 <code>(ConnGuard, oneshot::Receiver)</code>，
+                  然后在拨号和双向转发处使用 <code>tokio::select! { biased; _ = &amp;mut kill_rx =&gt; shutdown(), ... }</code>。
+                  一旦 <code>trip()</code> 被触发，所有活跃 TCP/UDS 隧道在毫秒内双向关闭，不会残留任何泄露通道。
+                </div>
+              </div>
+              <div class="pump">
+                <div style="font-weight:700;color:var(--amber);margin-bottom:6px;">📡 宿主机波动监控与降噪</div>
+                <div style="font-size:12.8px;color:var(--text-muted);">
+                  Linux 使用独立线程监听内核 <code>AF_NETLINK (NETLINK_ROUTE)</code>，并解析 <code>IFLA_IFNAME</code> 自动忽略
+                  <code>lo</code>、<code>veth*</code>、<code>docker*</code>、<code>br-*</code>、<code>cni*</code>、<code>podman*</code>、<code>virbr*</code> 等容器网卡抖动，避免误触发；
+                  macOS 监听 <code>PF_ROUTE</code> 原始路由套接字。
+                </div>
+              </div>
+              <div class="pump">
+                <div style="font-weight:700;color:var(--green);margin-bottom:6px;">♻️ 热重启自愈（不动 <code>tun0</code>）</div>
+                <div style="font-size:12.8px;color:var(--text-muted);">
+                  切 Wi-Fi 或休眠唤醒后，旧 Sidecar（尤其 QUIC/Hysteria2/Mux）可能持有失效套接字或旧物理 IP。
+                  <code>EgressManager</code> 会用新随机端口拉起全新 Sidecar，通过 <code>RwLock</code> 原子替换 <code>SharedDialer</code> 与
+                  <code>SharedPolicy</code>，再优雅关闭旧 Sidecar——全程不碰 <code>__tun-holder</code> 与 <code>tun0</code>。
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 08 Accounts & Control Plane -->
+        <section id="accounts">
+          <div class="sec-head">
+            <span class="sec-num">08</span>
+            <h2>多账号隔离、防覆盖对账与控制面</h2>
+            <span class="sec-sub">src/paths.rs · src/account.rs · src/control.rs</span>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <h3>📁 统一目录布局（Linux &amp; macOS 一致）</h3>
+              <pre><span class="k">~/.config/sandbox-claude/</span>           <span class="c"># 配置根目录（跨平台统一）</span>
+├── config.toml                     <span class="c"># 主配置（自动保留逐字段中文注释）</span>
+└── proxies/ (0700)                 <span class="c"># 沙盒专属代理配置目录</span>
+    ├── sing-box.example.json
+    ├── mihomo.example.yaml
+    └── &lt;用户导入的代理文件&gt; (0600)
+
+<span class="k">~/.local/share/sandbox-claude/</span>      <span class="c"># 数据与运行时目录</span>
+├── pools/                          <span class="c"># 多账号隔离池（永不碰宿主机 ~/.claude）</span>
+│   ├── default/home/.claude/ (0700)
+│   ├── work/home/.claude/ (0700)
+│   └── .login-staging-&lt;pid&gt;/       <span class="c"># sc login 新增账号暂存目录</span>
+├── sandboxes/&lt;name-hash&gt;/home/     <span class="c"># --no-shared-claude 单项目独立模式</span>
+├── run/ (0700)                     <span class="c"># 运行时控制与数据套接字</span>
+│   ├── daemon.pid / daemon.lock    <span class="c"># flock 并发防重入锁</span>
+│   ├── daemon-ctl.sock             <span class="c"># JSONL RPC 控制套接字</span>
+│   ├── shared-proxy.sock           <span class="c"># Linux 共享 Gate UDS</span>
+│   ├── resolv-shared.conf          <span class="c"># nameserver 10.200.0.1</span>
+│   └── client-&lt;pid&gt;.pid            <span class="c"># 活跃沙盒引用计数标记 (RAII)</span>
+└── logs/
+    ├── daemon.log / sidecar-*.log
+    ├── egress-YYYYMMDD.log         <span class="c"># 每日滚动放行/拦截日志</span>
+    └── killswitch-YYYYMMDD.log     <span class="c"># 每日滚动熔断/恢复日志</span></pre>
+            </div>
+
+            <div class="card">
+              <h3>👤 智能多账号与控制面 RPC</h3>
+              <p><strong>1. 无覆盖自动新增账号（两种机制）</strong></p>
+              <ul class="step-points">
+                <li><strong>暂存登录（<code>sc login</code>）</strong>：若当前默认账号已登录且未指定新名称，则挂载临时 <code>.login-staging-&lt;pid&gt;</code> 完成 OAuth。登录完成后比对 <code>accountUuid</code> / <code>emailAddress</code>：若是新号则按邮箱自动命名并移入 <code>pools/</code>；若是已有号则就地刷新凭证。</li>
+                <li><strong>会话内 <code>/login</code> 事后对账</strong>：每次 <code>sc</code> 启动前在<strong>纯内存</strong>拍摄 <code>AuthSnapshot</code>（不落盘、不写日志），退出后若发现换登了不同账号，自动新建账号目录保存新凭证，并把原账号目录还原为启动前快照！</li>
+                <li><strong>禁用嵌套沙盒</strong>：初始化账号目录时自动在隔离 <code>.claude/settings.json</code> 写入 <code>"sandbox": {"enabled": false}</code>，避免 Claude Code 内置沙盒与外层 <code>bwrap</code> 冲突。</li>
+              </ul>
+
+              <p style="margin-top:12px;"><strong>2. Unix Socket JSON-Lines 控制面（<code>daemon-ctl.sock</code>）</strong></p>
+              <pre><span class="k">Status</span>   → 查询守护进程状态、已接入沙盒数、KillSwitch 统计与当前上游
+<span class="k">Endpoint</span> → 返回 shared-proxy.sock / tcp_port / tun_holder_pid / 配置指纹
+<span class="k">Cut</span>      → 手动触发 killswitch.trip() 立即断网（sc net cut）
+<span class="k">Resume</span>   → 探测恢复，若 Sidecar 僵死自动热重启自愈（sc net resume）
+<span class="k">Reload</span>   → 重读 config.toml，原子热切 Sidecar &amp; 白名单（不动 tun0）
+<span class="k">Shutdown</span> → 优雅停止守护进程、__tun-holder 与 Sidecar（sc net down）</pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- 09 Module Index -->
+        <section id="modules">
+          <div class="sec-head">
+            <span class="sec-num">09</span>
+            <h2>Rust 源码模块地图（<code>src/</code>）</h2>
+            <span class="sec-sub">18 个模块 · 单一二进制多角色自调用</span>
+          </div>
+
+          <div class="callout" style="margin-top:0;margin-bottom:16px;">
+            <strong>单二进制多角色架构（Self-Exec Pattern）</strong>：整个项目编译为单一二进制 <code>sandbox-claude</code>（软链别名 <code>sc</code>），通过隐藏子命令扮演 5 个内部角色：
+            <code>__net-daemon</code>（共享出口守护进程）、<code>__tun-holder</code>（持久化共享 <code>tun0</code> 持有者）、
+            <code>__tun-probe</code>（端到端 TLS 预检子进程）、<code>__tun-exec</code>（单会话独占 TUN 桥接）、
+            <code>__sandbox-exec</code>（L7 模式沙盒内 TCP↔UDS 中继）。
+          </div>
+
+          <div class="mod-grid">
+            <div class="mod-card">
+              <div class="mod-file">src/main.rs</div>
+              <div class="mod-desc">程序入口、单线程 Fast Path 分发、CLI 子命令处理与会话编排核心。</div>
+              <div class="mod-syms">main · run_sandboxed_session · run_use_command</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/daemon.rs</div>
+              <div class="mod-desc">共享出口后台守护进程、flock 锁、配置指纹与 <code>EgressManager</code> 无损热切。</div>
+              <div class="mod-syms">ensure_shared_daemon · EgressManager · run_net_daemon_forever</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/tun_net.rs</div>
+              <div class="mod-desc">Linux 免 Root <code>unshare</code> 创建 <code>tun0</code>、<code>smoltcp</code> 协议栈与内置 Fake-DNS。</div>
+              <div class="mod-syms">enter_rootless_tun_netns · FakeDnsTable · build_fake_dns_reply</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/sandbox/linux.rs</div>
+              <div class="mod-desc">构建 <code>bwrap</code> 参数、<code>pre_exec</code> <code>setns()</code> 加入共享 TUN、防逃逸挂载。</div>
+              <div class="mod-syms">build_bwrap_args_for_tun · run_bwrap_joining_shared_tun</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/sandbox/macos.rs</div>
+              <div class="mod-desc">动态生成 macOS Seatbelt SBPL 策略、屏蔽 Keychain 与宿主机 <code>$HOME</code>。</div>
+              <div class="mod-syms">generate_seatbelt_profile · run_seatbelt_sandbox</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/sandbox/mod.rs</div>
+              <div class="mod-desc">跨平台 <code>SandboxSpec</code> 抽象与环境变量严格清洗逻辑。</div>
+              <div class="mod-syms">SandboxSpec · build_sanitized_env · run_sandbox</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/sidecar.rs</div>
+              <div class="mod-desc">托管 <code>sing-box</code>/<code>mihomo</code>/<code>xray</code>、最小化配置净化与绕过宿主机 TUN。</div>
+              <div class="mod-syms">start_sidecar_tagged · sanitize_engine_config · detect_host_physical_ipv4</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/proxy.rs</div>
+              <div class="mod-desc">Gate 双协议代理（HTTP/CONNECT + SOCKS5）、白名单匹配与每日日志。</div>
+              <div class="mod-syms">start_unix_proxy · start_tcp_proxy · ProxyPolicy · SharedPolicy</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/upstream.rs</div>
+              <div class="mod-desc">上游拨号器（Direct / SOCKS5h / HTTP）、物理接口绑定与私网 IP 防 SSRF。</div>
+              <div class="mod-syms">UpstreamDialer · SharedDialer · is_private_or_special_ip</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/killswitch.rs</div>
+              <div class="mod-desc">线程安全 Fail-Closed 熔断器，基于 <code>oneshot</code> 集合瞬时切断活跃连接。</div>
+              <div class="mod-syms">KillSwitch · register_conn · trip · resume</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/watchdog.rs</div>
+              <div class="mod-desc">Netlink / <code>PF_ROUTE</code> 宿主机波动监听、定时探活、IP 防漂移与自动冷却自愈。</div>
+              <div class="mod-syms">start_watchdog · watch_host_network_loop · verify_upstream_and_ip</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/probe.rs</div>
+              <div class="mod-desc">零依赖手写 DNS A 查询与 TLS 1.2 ClientHello/ServerHello 预检校验器。</div>
+              <div class="mod-syms">probe_shared_tun_subprocess · build_tls_client_hello · verify_tls_server_hello</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/relay.rs</div>
+              <div class="mod-desc">Linux L7 Proxy 模式内置的 Loopback TCP ↔ Unix Socket 异步中继（零 socat）。</div>
+              <div class="mod-syms">run_internal_sandbox_exec</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/control.rs</div>
+              <div class="mod-desc">Unix Socket JSON-Lines RPC 服务端与客户端，驱动 <code>sc net</code> 全套命令。</div>
+              <div class="mod-syms">start_control_server · send_control_request · ControlRequest</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/account.rs</div>
+              <div class="mod-desc">多账号发现、交互选号、登录暂存与会话后自动防覆盖对账。</div>
+              <div class="mod-syms">capture_auth_snapshot · reconcile_post_session_auth · finalize_staged_login</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/config.rs</div>
+              <div class="mod-desc">全量 TOML 配置结构、默认白名单、启动门禁与带注释配置渲染器。</div>
+              <div class="mod-syms">Config · NetworkConfig · validate_tun_configured · render_annotated_config</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/paths.rs</div>
+              <div class="mod-desc">隔离路径解析、权限初始化、嵌套沙盒关闭与跨午夜每日日志滚动。</div>
+              <div class="mod-syms">GatePaths · ensure_layout · resolve_daily_log_path</div>
+            </div>
+            <div class="mod-card">
+              <div class="mod-file">src/claude_bin.rs &amp; cli.rs</div>
+              <div class="mod-desc">解析宿主机 <code>claude</code> 二进制与用户工具链目录；<code>clap</code> 参数与隐藏子命令定义。</div>
+              <div class="mod-syms">resolve_claude_binary · discover_user_toolchains · Cli</div>
+            </div>
+          </div>
+        </section>
+
+      </div>
+    </main>
+  </div>
+
+  <script>
+    // 1. Theme toggle
+    const rootEl = document.documentElement;
+    const savedTheme = localStorage.getItem('sc-arch-theme');
+    if (savedTheme) rootEl.setAttribute('data-theme', savedTheme);
+
+    function toggleTheme() {
+      const next = rootEl.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+      rootEl.setAttribute('data-theme', next);
+      localStorage.setItem('sc-arch-theme', next);
+    }
+    document.getElementById('themeToggle').addEventListener('click', toggleTheme);
+    document.getElementById('mobileThemeBtn').addEventListener('click', toggleTheme);
+
+    // Mobile sidebar
+    const sidebar = document.getElementById('sidebar');
+    document.getElementById('mobileMenuBtn').addEventListener('click', () => {
+      sidebar.classList.toggle('open');
+    });
+    sidebar.querySelectorAll('a').forEach(a => {
+      a.addEventListener('click', () => sidebar.classList.remove('open'));
+    });
+
+    // 2. Architecture Tabs
+    document.querySelectorAll('#archTabs .tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#archTabs .tab-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('#architecture .tab-panel').forEach(p => p.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById(btn.dataset.tab).classList.add('active');
+      });
+    });
+
+    // 3. Lifecycle Interactive Stepper
+    const stepsData = [
+      {
+        badge: 'src/main.rs:49-205',
+        title: 'Stage 1 · 命令分发与单线程 Fast Path',
+        desc: '在创建 Tokio 多线程运行时之前，先拦截必须在单线程下调用 Linux namespace 系统调用的内部子命令。',
+        points: [
+          '<strong>为什么必须单线程？</strong> Linux 内核规定多线程进程调用 <code>unshare(CLONE_NEWUSER)</code> 或 <code>setns(CLONE_NEWUSER)</code> 会直接返回 <code>EINVAL</code>。',
+          '<strong>三大单线程 Fast Path</strong>：<code>__tun-holder</code>（共享 TUN 持有者）、<code>__tun-exec</code>（单会话 TUN）、<code>__tun-probe</code>（预检子进程）。',
+          '普通用户命令（如 <code>sc</code>、<code>sc login</code>、<code>sc net</code>）则会继续初始化多线程 Tokio 运行时并进入 <code>real_main()</code>。'
+        ],
+        code: `if Command::InternalTunHolder { ... } => {
+    let setup = tun_net::enter_rootless_tun_netns(...)?; // 单线程 unshare!
+    let rt = tokio::runtime::Builder::new_multi_thread().build()?;
+    rt.block_on(tun_net::run_tun_holder_forever(setup, ...))
+}`
+      },
+      {
+        badge: 'src/config.rs · src/account.rs',
+        title: 'Stage 2 · 配置加载、多账号选号与启动前快照',
+        desc: '读取统一的 ~/.config/sandbox-claude/config.toml，合并命令行临时覆盖参数，并决定本次会话使用哪个隔离账号。',
+        points: [
+          '<strong>智能选号</strong>：当存在 ≥2 个隔离账号且处于交互式 TTY（未传 <code>-a</code> 或 <code>-p</code>）时，按 <code>account_prompt = "auto"</code> 自动弹出账号选择菜单。',
+          '<strong>目录就绪</strong>：<code>GatePaths::ensure_layout()</code> 以 <code>0700</code> 权限初始化账号目录，并自动在隔离 <code>.claude/settings.json</code> 关闭 Claude Code 内置嵌套沙盒。',
+          '<strong>内存快照</strong>：启动前调用 <code>capture_auth_snapshot()</code> 在内存中备份当前账号的 <code>.credentials.json</code> 与 <code>oauthAccount</code>，用于退出后防覆盖对账。'
+        ],
+        code: `let auth_before = account::capture_auth_snapshot(&root, &active_account, &default_account);
+let resolved = resolve_claude_binary(cfg.claude.binary.as_deref())?;`
+      },
+      {
+        badge: 'src/config.rs:410 · src/main.rs:1233',
+        title: 'Stage 3 · Fail-Closed 启动强门禁',
+        desc: '绝不允许在未配置独立出口的情况下“悄悄走宿主机网络”启动 Claude Code。',
+        points: [
+          '<strong>强制检查 <code>stack == "tun"</code></strong>：若用户尚未运行 <code>sc use &lt;代理&gt;</code>（或刚执行过 <code>sc use off</code>），直接报错拒绝启动。',
+          '<strong>强制检查独立出口</strong>：<code>sidecar</code>、<code>upstream</code>、<code>bind_interface</code> 三者至少配置其一，否则拒绝启动。',
+          '<strong>Linux 宿主机设备检查</strong>：确认 <code>/dev/net/tun</code> 存在且可访问。'
+        ],
+        code: `cfg.network.validate_tun_configured()?;
+#[cfg(target_os = "linux")]
+if !Path::new("/dev/net/tun").exists() {
+    bail!("/dev/net/tun is not available; refusing to start sandbox without TUN");
+}`
+      },
+      {
+        badge: 'src/daemon.rs:96-190',
+        title: 'Stage 4 · 拉起或复用共享出口守护进程 (__net-daemon)',
+        desc: '默认 shared_egress = true 时，所有沙盒窗口共享唯一一份 Sidecar + Gate + Watchdog + tun0。',
+        points: [
+          '<strong>并发安全</strong>：通过 <code>daemon.lock</code> 加 <code>flock(LOCK_EX)</code>，同时打开多个窗口也不会竞态拉起多个守护进程。',
+          '<strong>配置指纹复用</strong>：对比运行中守护进程的 FNV-1a 配置指纹；一致直接复用，不一致且无活跃客户端时自动重启生效。',
+          '<strong>后台守护化</strong>：在 <code>pre_exec</code> 中调用 <code>setsid()</code> 脱离当前终端控制，依次拉起 Sidecar → Gate Proxy → Watchdog → <code>__tun-holder</code> → Control RPC。',
+          '<strong>断网自愈预处理</strong>：若发现共享出口当前处于 <code>Tripped</code> 熔断状态，启动前先自动发送 <code>ControlRequest::Resume</code> 尝试热重启 Sidecar 恢复。'
+        ],
+        code: `let ep = ensure_shared_daemon(&cfg, cfg_path, &paths.run_dir, &paths.logs_dir).await?;
+// 若 Kill-Switch 处于 Tripped，先自动尝试 verified resume (必要时热重启 Sidecar)
+if status.killswitch.state == GateNetState::Tripped {
+    send_control_request(&ctl_sock, &ControlRequest::Resume { force: false }).await?;
+}`
+      },
+      {
+        badge: 'src/probe.rs:369-519',
+        title: 'Stage 5 · 端到端真实 TLS 预检 (__tun-probe)',
+        desc: '在真正启动 Claude Code 之前，模拟一次完整链路的数据包测试，确保代理和 TUN 100% 畅通。',
+        points: [
+          '<strong>Linux 真机链路验证</strong>：派生 <code>__tun-probe</code> 子进程 → <code>setns()</code> 加入共享 <code>tun0</code> netns → 发真实 UDP:53 DNS A 查询给 <code>10.200.0.1</code> 获取 Fake-IP → 经 <code>tun0 → smoltcp → UDS → Gate → Sidecar</code> 拨号 TCP。',
+          '<strong>零依赖手写 TLS 握手</strong>：直接发送标准 TLS 1.2 <code>ClientHello</code>（携带 <code>claude.ai</code> SNI），验证远端返回有效 TLS <code>ServerHello (0x02)</code> 记录。',
+          '<strong>Fail-Closed 拦截</strong>：任何一环超时或被拒，直接报错中止，绝不把坏网络暴露给 Claude Code。'
+        ],
+        code: `// Linux: Fake-DNS (10.200.0.1:53) -> Fake-IP (198.18.x.x:443) -> TLS ServerHello
+probe::probe_shared_tun_subprocess(hpid, &tun.gateway, "claude.ai", 443, 8).await?;
+// macOS: Authenticated SOCKS5 over 127.0.0.1:<port> -> TLS ServerHello
+probe::probe_via_tcp_gate(port, token, "claude.ai", 443, timeout).await?;`
+      },
+      {
+        badge: 'src/sandbox/linux.rs:366 · macos.rs:168',
+        title: 'Stage 6 · 加入共享网络并启动受限沙盒',
+        desc: '注册活跃客户端 RAII 守卫，进入隔离沙盒运行 Claude Code，完全继承当前终端 TTY。',
+        points: [
+          '<strong>引用计数登记</strong>：创建 <code>run/client-&lt;pid&gt;.pid</code>（Drop 时自动删除），供 <code>sc net status</code> 统计接入沙盒数。',
+          '<strong>Linux 共享 TUN 启动</strong>：<code>pre_exec</code> 内通过 <code>setns()</code> 加入 <code>__tun-holder</code> 的 <code>userns + netns</code>，再执行 <code>bwrap --unshare-all --share-net --uid real --gid real --cap-drop ALL --clearenv ...</code>。',
+          '<strong>macOS Seatbelt 启动</strong>：写入临时 SBPL 文件并注入带 24 位随机 Token 的代理环境变量，调用 <code>/usr/bin/sandbox-exec -f &lt;sb&gt;</code>。'
+        ],
+        code: `// Linux pre_exec (fork 后单线程子进程内，零堆分配)
+libc::setns(user_ns_fd, libc::CLONE_NEWUSER);
+libc::setns(net_ns_fd,  libc::CLONE_NEWNET);
+// 随后 exec bwrap --unshare-all --share-net --uid <real> --gid <real> --cap-drop ALL`
+      },
+      {
+        badge: 'src/account.rs:494-552',
+        title: 'Stage 7 · 退出清理与多账号自动对账',
+        desc: 'Claude Code 退出后，回收临时资源，并检测用户是否在会话内通过 /login 切换了账号。',
+        points: [
+          '<strong>自动拆号防覆盖</strong>：对比退出后的认证信息与启动前内存快照 <code>auth_before</code>。如果 <code>accountUuid</code> 或 <code>email</code> 变成了一个新账号，自动创建新账号目录（如 <code>alice-corp</code>）保存新凭证，并把原账号还原！',
+          '<strong>共享出口常驻</strong>：共享守护进程与 <code>tun0</code> 保持后台运行，下次再敲 <code>sc</code> 无需重拉 Sidecar，实现毫秒级秒开。',
+          '<strong>独立会话清理</strong>：若本次使用了临时 <code>--proxy</code> 等覆盖参数走了独立会话路径，退出时同步关闭专属 Sidecar、Gate、Watchdog 与 Control Server。'
+        ],
+        code: `reconcile_post_session_auth(&root, &active_account, &default_account, &before, true)?;
+// 若检测到新号: AddedNewAccount { new_account, preserved_account } -> 原账号完整保留！`
+      }
+    ];
+
+    const stepDetailEl = document.getElementById('stepDetail');
+    function renderStep(idx) {
+      const s = stepsData[idx];
+      stepDetailEl.innerHTML = `
+        <div class="step-detail-head">
+          <h3>${s.title}</h3>
+          <span class="badge accent">${s.badge}</span>
+        </div>
+        <p style="margin:0;color:var(--text-muted);font-size:14px;">${s.desc}</p>
+        <ul class="step-points">
+          ${s.points.map(p => `<li>${p}</li>`).join('')}
+        </ul>
+        <pre>${s.code.replace(/</g, '&lt;').replace(/>/g, '&gt;')}</pre>
+      `;
+    }
+    document.querySelectorAll('#lifecycleStepper .step-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('#lifecycleStepper .step-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        renderStep(Number(btn.dataset.step));
+      });
+    });
+    renderStep(0);
+
+    // 4. Interactive Gate Policy Simulator (mirrors src/proxy.rs & src/upstream.rs)
+    const ANTHROPIC_DOMAINS = [
+      'api.anthropic.com','claude.ai','claude.com','*.claude.ai','*.claude.com',
+      'console.anthropic.com','platform.claude.com','auth.anthropic.com','statsig.anthropic.com','sentry.io'
+    ];
+    const DEFAULT_ALLOW_DOMAINS = [
+      'github.com','api.github.com','registry.npmjs.org','pypi.org',
+      'files.pythonhosted.org','crates.io','index.crates.io','static.crates.io'
+    ];
+    const DEV_DOMAINS = [
+      'github.com','*.github.com','*.githubusercontent.com','gitlab.com',
+      'registry.npmjs.org','*.npmjs.org','pypi.org','files.pythonhosted.org',
+      'crates.io','*.crates.io','proxy.golang.org','sum.golang.org',
+      'rubygems.org','deb.debian.org','security.debian.org','archive.ubuntu.com'
+    ];
+
+    function domainMatches(host, pat) {
+      const h = host.trim().replace(/\.+$/, '').toLowerCase();
+      const p = pat.trim().replace(/\.+$/, '').toLowerCase();
+      if (!p) return false;
+      if (p.startsWith('*.')) {
+        const suffix = p.slice(2);
+        return h === suffix || h.endsWith('.' + suffix);
+      }
+      return h === p;
+    }
+
+    function parseIPv4(s) {
+      const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
+      if (!m) return null;
+      const parts = m.slice(1).map(Number);
+      if (parts.some(n => n > 255)) return null;
+      return parts;
+    }
+
+    function isPrivateIPv4(p) {
+      const [a, b] = p;
+      if (a === 10) return 'RFC1918 10.0.0.0/8';
+      if (a === 172 && b >= 16 && b <= 31) return 'RFC1918 172.16.0.0/12';
+      if (a === 192 && b === 168) return 'RFC1918 192.168.0.0/16';
+      if (a === 127) return 'Loopback 127.0.0.0/8';
+      if (a === 169 && b === 254) return 'Link-Local / Cloud Metadata 169.254.0.0/16';
+      if (a === 100 && (b & 0xc0) === 64) return 'CGNAT 100.64.0.0/10';
+      if (a === 0 || a >= 224) return 'Special / Multicast';
+      return null;
+    }
+
+    const simHost = document.getElementById('simHost');
+    const simMode = document.getElementById('simMode');
+    const simKs = document.getElementById('simKs');
+    const simIpRule = document.getElementById('simIpRule');
+    const simPipeline = document.getElementById('simPipeline');
+    const simVerdict = document.getElementById('simVerdict');
+
+    function runSim() {
+      const rawHost = simHost.value.trim().replace(/\.+$/, '').toLowerCase();
+      const mode = simMode.value;
+      const ksTripped = simKs.value === 'tripped';
+      const allowIpLiterals = simIpRule.value === 'allow_lit';
+
+      const stages = [];
+      let blocked = false;
+      let verdictText = '';
+      let verdictColor = 'var(--green)';
+
+      // Stage 1: Session Auth
+      stages.push({
+        title: '① 会话鉴权',
+        status: 'pass',
+        badge: 'PASS',
+        msg: 'Linux UDS 0600 / macOS 24位 Token 验证通过'
+      });
+
+      // Stage 2: Kill-Switch
+      if (ksTripped) {
+        blocked = true;
+        stages.push({
+          title: '② Kill-Switch',
+          status: 'fail',
+          badge: 'TRIPPED',
+          msg: '熔断已激活 → HTTP 503 (X-Sandbox-Claude: emergency-cutoff) / SOCKS5 0x03'
+        });
+        verdictText = `[KILLSWITCH] CONNECT ${rawHost || '(empty)'}:443 — 紧急断网生效，拒绝建立连接（Claude 进程保持存活）`;
+        verdictColor = 'var(--red)';
+      } else {
+        stages.push({
+          title: '② Kill-Switch',
+          status: 'pass',
+          badge: 'ACTIVE',
+          msg: '未熔断，注册 oneshot 连接取消句柄'
+        });
+      }
+
+      // Stage 3: Domain & IP Literal Policy
+      const ipv4 = parseIPv4(rawHost);
+      const isIp = Boolean(ipv4) || rawHost.includes(':');
+      if (blocked) {
+        stages.push({ title: '③ 域名白名单', status: 'skip', badge: 'SKIP', msg: '已被前置阶段拦截' });
+      } else if (!rawHost) {
+        blocked = true;
+        stages.push({ title: '③ 域名白名单', status: 'fail', badge: '400', msg: '空目标主机名' });
+        verdictText = `[BLOCKED] 空目标 Host`;
+        verdictColor = 'var(--red)';
+      } else if (isIp && !allowIpLiterals) {
+        blocked = true;
+        stages.push({
+          title: '③ 域名白名单',
+          status: 'fail',
+          badge: '403',
+          msg: `direct IP literal blocked: ${rawHost} (防止绕过域名白名单)`
+        });
+        verdictText = `[BLOCKED] ${rawHost} — 禁止直接访问 IP 字面量（HTTP 403 / SOCKS5 0x02）`;
+        verdictColor = 'var(--red)';
+      } else if (mode === 'open') {
+        stages.push({
+          title: '③ 域名白名单',
+          status: 'pass',
+          badge: 'OPEN',
+          msg: 'open 模式放行所有域名（仍受私网防护与 Kill-Switch 管控）'
+        });
+      } else {
+        const allowList = [...ANTHROPIC_DOMAINS, ...DEFAULT_ALLOW_DOMAINS, ...(mode === 'dev' ? DEV_DOMAINS : [])];
+        const matched = allowList.find(pat => domainMatches(rawHost, pat));
+        if (matched) {
+          stages.push({
+            title: '③ 域名白名单',
+            status: 'pass',
+            badge: 'MATCH',
+            msg: `命中规则 "${matched}" (mode=${mode})`
+          });
+        } else {
+          blocked = true;
+          stages.push({
+            title: '③ 域名白名单',
+            status: 'fail',
+            badge: '403',
+            msg: `domain not in ${mode} allowlist: ${rawHost}`
+          });
+          verdictText = `[BLOCKED] ${rawHost} — 不在 ${mode} 白名单中（HTTP 403 / SOCKS5 0x02），写入 egress.log`;
+          verdictColor = 'var(--red)';
+        }
+      }
+
+      // Stage 4: Upstream Dialer + SSRF Protection
+      if (blocked) {
+        stages.push({ title: '④ 上游拨号 & SSRF', status: 'skip', badge: 'SKIP', msg: '已被前置阶段拦截' });
+      } else if (ipv4 && isPrivateIPv4(ipv4)) {
+        blocked = true;
+        const why = isPrivateIPv4(ipv4);
+        stages.push({
+          title: '④ 上游拨号 & SSRF',
+          status: 'fail',
+          badge: '403',
+          msg: `blocked private/special IP: ${rawHost} (${why})`
+        });
+        verdictText = `[BLOCKED] ${rawHost} — 命中防 SSRF 规则 (${why})，拦截访问宿主机内网/云元数据！`;
+        verdictColor = 'var(--red)';
+      } else {
+        stages.push({
+          title: '④ 上游拨号 & SSRF',
+          status: 'pass',
+          badge: 'DIAL',
+          msg: `经 Sidecar (socks5h:// 远端解析，零宿主机 DNS 泄漏) 建立双向隧道`
+        });
+        verdictText = `[ALLOWED] ${rawHost}:443 — 通过全部 4 道安全检查 → 经独立 Sidecar 代理出站，记录 egress-YYYYMMDD.log`;
+        verdictColor = 'var(--green)';
+      }
+
+      simPipeline.innerHTML = stages.map(s => `
+        <div class="gate-stage ${s.status}">
+          <div class="gate-stage-title">
+            <span>${s.title}</span>
+            <span style="font-family:var(--font-mono);font-size:11px;">${s.badge}</span>
+          </div>
+          <div class="gate-stage-msg">${s.msg}</div>
+        </div>
+      `).join('');
+
+      simVerdict.style.borderColor = verdictColor;
+      simVerdict.style.color = verdictColor;
+      simVerdict.textContent = verdictText;
+    }
+
+    [simHost, simMode, simKs, simIpRule].forEach(el => {
+      el.addEventListener('input', runSim);
+      el.addEventListener('change', runSim);
+    });
+    document.querySelectorAll('.sim-presets .chip').forEach(btn => {
+      btn.addEventListener('click', () => {
+        simHost.value = btn.dataset.host;
+        runSim();
+      });
+    });
+    runSim();
+
+    // 5. Scroll Spy for Sidebar TOC
+    const sections = Array.from(document.querySelectorAll('main section[id]'));
+    const navLinks = Array.from(document.querySelectorAll('#tocNav a'));
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach(entry => {
+        if (entry.isIntersecting) {
+          const id = entry.target.id;
+          navLinks.forEach(a => a.classList.toggle('active', a.getAttribute('href') === '#' + id));
+        }
+      });
+    }, { rootMargin: '-18% 0px -70% 0px' });
+    sections.forEach(sec => observer.observe(sec));
+  </script>
+</body>
+</html>

@@ -1,0 +1,80 @@
+# ==============================================================================
+# sandbox-claude 专属 mihomo (Clash Meta) 代理配置示例
+# 复制为 ~/.config/sandbox-claude/proxies/mihomo.yaml 并填入你的节点信息，
+# 然后执行: sc use mihomo
+#
+# 说明：
+# - 开启 sanitize_config = true（默认）时，sandbox-claude 启动 sidecar 会自动：
+#   1) 强制 tun.enable = false、allow-lan = false、bind-address = 127.0.0.1
+#   2) 移除 mixed-port / port / external-controller 等固定宿主机端口
+#   3) 自动分配临时随机 socks-port，绝不与宿主机 Clash / Mihomo 冲突
+# ==============================================================================
+
+mode: rule
+log-level: warning
+ipv6: false
+
+# 占位端口；sandbox-claude 会自动替换为临时随机端口并关闭 tun
+socks-port: 10808
+allow-lan: false
+tun:
+  enable: false
+
+proxies:
+  # --- 方案 1：VLESS + Reality ---
+  - name: "claude-node"
+    type: vless
+    server: YOUR_SERVER_IP_OR_DOMAIN
+    port: 443
+    uuid: 00000000-0000-0000-0000-000000000000
+    network: tcp
+    tls: true
+    udp: true
+    flow: xtls-rprx-vision
+    servername: www.microsoft.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: YOUR_REALITY_PUBLIC_KEY
+      short-id: YOUR_SHORT_ID
+
+  # --- 方案 2：Hysteria2（按需取消注释并加到 proxy-groups）---
+  # - name: "hy2-node"
+  #   type: hysteria2
+  #   server: YOUR_SERVER_IP_OR_DOMAIN
+  #   port: 443
+  #   password: YOUR_PASSWORD
+  #   sni: YOUR_DOMAIN
+
+  # --- 方案 3：Shadowsocks ---
+  # - name: "ss-node"
+  #   type: ss
+  #   server: YOUR_SERVER_IP_OR_DOMAIN
+  #   port: 8388
+  #   cipher: aes-256-gcm
+  #   password: YOUR_PASSWORD
+
+  # --- 方案 4：Trojan ---
+  # - name: "trojan-node"
+  #   type: trojan
+  #   server: YOUR_SERVER_IP_OR_DOMAIN
+  #   port: 443
+  #   password: YOUR_PASSWORD
+  #   sni: YOUR_DOMAIN
+
+  # --- 方案 5：上游 SOCKS5 ---
+  # - name: "socks5-node"
+  #   type: socks5
+  #   server: 127.0.0.1
+  #   port: 1080
+  #   username: ""
+  #   password: ""
+
+proxy-groups:
+  - name: "PROXY"
+    type: select
+    proxies:
+      - claude-node
+
+rules:
+  # 沙盒内所有允许域名全部走独立代理组（不回落直连）
+  - MATCH,PROXY

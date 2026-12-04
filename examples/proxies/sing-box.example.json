@@ -1,0 +1,112 @@
+{
+  // ============================================================================
+  // sandbox-claude 专属 sing-box 代理配置示例
+  // 复制为 ~/.config/sandbox-claude/proxies/sing-box.json 并填入你的节点信息，
+  // 然后执行: sc use sing-box
+  //
+  // 说明：
+  // - 开启 sanitize_config = true（默认）时，sandbox-claude 启动 sidecar 会自动：
+  //   1) 移除任何 tun / redirect / tproxy 入站及 experimental.clash_api
+  //   2) 自动注入一个临时的 127.0.0.1:<随机端口> SOCKS5 入站
+  //   因此完全不会与宿主机已运行的 sing-box / Clash / VPN 冲突。
+  // ============================================================================
+  "log": {
+    "level": "warn",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "tag": "remote-dns",
+        "address": "https://1.1.1.1/dns-query",
+        "detour": "proxy"
+      }
+    ],
+    "strategy": "ipv4_only"
+  },
+  "inbounds": [
+    // 占位入站；sandbox-claude 会自动改写为临时 127.0.0.1 随机端口
+    {
+      "type": "socks",
+      "tag": "sandbox-claude-in",
+      "listen": "127.0.0.1",
+      "listen_port": 10808
+    }
+  ],
+  "outbounds": [
+    // --- 方案 1：VLESS + Reality（推荐，按需修改 server / uuid / public_key / short_id）---
+    {
+      "type": "vless",
+      "tag": "proxy",
+      "server": "YOUR_SERVER_IP_OR_DOMAIN",
+      "server_port": 443,
+      "uuid": "00000000-0000-0000-0000-000000000000",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "enabled": true,
+        "server_name": "www.microsoft.com",
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        },
+        "reality": {
+          "enabled": true,
+          "public_key": "YOUR_REALITY_PUBLIC_KEY",
+          "short_id": "YOUR_SHORT_ID"
+        }
+      }
+    },
+
+    // --- 方案 2：Hysteria2（如需使用，把上面 vless 删掉并取消此段注释）---
+    /*
+    {
+      "type": "hysteria2",
+      "tag": "proxy",
+      "server": "YOUR_SERVER_IP_OR_DOMAIN",
+      "server_port": 443,
+      "password": "YOUR_PASSWORD",
+      "tls": {
+        "enabled": true,
+        "server_name": "YOUR_DOMAIN"
+      }
+    },
+    */
+
+    // --- 方案 3：Shadowsocks（如需使用，替换上面 proxy 节点）---
+    /*
+    {
+      "type": "shadowsocks",
+      "tag": "proxy",
+      "server": "YOUR_SERVER_IP_OR_DOMAIN",
+      "server_port": 8388,
+      "method": "2022-blake3-aes-128-gcm",
+      "password": "YOUR_PASSWORD"
+    },
+    */
+
+    // --- 方案 4：Trojan（如需使用，替换上面 proxy 节点）---
+    /*
+    {
+      "type": "trojan",
+      "tag": "proxy",
+      "server": "YOUR_SERVER_IP_OR_DOMAIN",
+      "server_port": 443,
+      "password": "YOUR_PASSWORD",
+      "tls": {
+        "enabled": true,
+        "server_name": "YOUR_DOMAIN"
+      }
+    },
+    */
+
+    {
+      "type": "direct",
+      "tag": "direct"
+    }
+  ],
+  "route": {
+    // 沙盒内所有允许域名统一走独立代理节点（不走宿主机直连）
+    "final": "proxy",
+    "auto_detect_interface": true
+  }
+}

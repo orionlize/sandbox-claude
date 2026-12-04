@@ -1,0 +1,118 @@
+{
+  // ============================================================================
+  // sandbox-claude 专属 Xray 代理配置示例
+  // 复制为 ~/.config/sandbox-claude/proxies/xray.json 并填入你的节点信息，
+  // 然后执行: sc use xray
+  //
+  // 说明：
+  // - 开启 sanitize_config = true（默认）时，sandbox-claude 启动 sidecar 会自动：
+  //   1) 移除任何 dokodemo-door 透明代理入站与 api 控制端口
+  //   2) 自动注入临时的 127.0.0.1:<随机端口> SOCKS5 入站
+  //   因此完全不会与宿主机已运行的 Xray / V2Ray 冲突。
+  // ============================================================================
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    // 占位入站；sandbox-claude 会自动改写为临时 127.0.0.1 随机端口
+    {
+      "tag": "sandbox-claude-in",
+      "listen": "127.0.0.1",
+      "port": 10808,
+      "protocol": "socks",
+      "settings": {
+        "auth": "noauth",
+        "udp": false
+      }
+    }
+  ],
+  "outbounds": [
+    // --- 方案 1：VLESS + Reality（推荐，按需修改 address / id / publicKey / shortId）---
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "YOUR_SERVER_IP_OR_DOMAIN",
+            "port": 443,
+            "users": [
+              {
+                "id": "00000000-0000-0000-0000-000000000000",
+                "encryption": "none",
+                "flow": "xtls-rprx-vision"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "fingerprint": "chrome",
+          "serverName": "www.microsoft.com",
+          "publicKey": "YOUR_REALITY_PUBLIC_KEY",
+          "shortId": "YOUR_SHORT_ID"
+        }
+      }
+    },
+
+    // --- 方案 2：Trojan（如需使用，替换上面 proxy 节点）---
+    /*
+    {
+      "tag": "proxy",
+      "protocol": "trojan",
+      "settings": {
+        "servers": [
+          {
+            "address": "YOUR_SERVER_IP_OR_DOMAIN",
+            "port": 443,
+            "password": "YOUR_PASSWORD"
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "YOUR_DOMAIN"
+        }
+      }
+    },
+    */
+
+    // --- 方案 3：Shadowsocks（如需使用，替换上面 proxy 节点）---
+    /*
+    {
+      "tag": "proxy",
+      "protocol": "shadowsocks",
+      "settings": {
+        "servers": [
+          {
+            "address": "YOUR_SERVER_IP_OR_DOMAIN",
+            "port": 8388,
+            "method": "aes-256-gcm",
+            "password": "YOUR_PASSWORD"
+          }
+        ]
+      }
+    },
+    */
+
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "type": "field",
+        "inboundTag": ["sandbox-claude-in"],
+        "outboundTag": "proxy"
+      }
+    ]
+  }
+}
