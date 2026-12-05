@@ -1,10 +1,14 @@
 pub mod linux;
 pub mod macos;
 pub mod macos_vm;
+#[cfg(target_os = "linux")]
+pub mod seccomp;
+pub mod workspace_guard;
 
 use crate::claude_bin::{ResolvedClaude, ToolchainMount, discover_user_toolchains};
 use crate::config::{Config, MacOsBackend, MountConfig, MountMode};
 use crate::device_identity::{DeviceProfile, load_or_create_profile};
+use crate::guest_home_migration;
 use crate::paths::GatePaths;
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
@@ -62,6 +66,74 @@ fn toolchain_guest_path(rel: &Path) -> PathBuf {
     guest
 }
 
+/// Home-relative locations holding credentials or isolation-critical state. A directory that
+/// contains one of them is never mounted automatically.
+const SENSITIVE_HOME_DIRS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".claude",
+    ".aws",
+    ".azure",
+    ".kube",
+    ".docker",
+    ".password-store",
+    ".mozilla",
+    ".config/sandbox-claude",
+    ".config/gcloud",
+    ".config/gh",
+    ".config/google-chrome",
+    ".config/chromium",
+    ".local/share/keyrings",
+];
+
+/// Why a toolchain / host `PATH` directory must not be mounted automatically, if so.
+///
+/// These mounts happen without the user asking for them, so instead of a warning (as for
+/// explicit `[[filesystem.mounts]]`) anything that would hand the sandbox credentials or host
+/// services is skipped: the host home or a directory containing it (a `PATH` with `$HOME` in it
+/// would expose `~/.ssh` and every other account's credentials), a directory containing the data
+/// root or another sensitive location, the user runtime directory, and any directory holding a
+/// Unix socket — a socket stays connectable through a read-only bind mount (session bus,
+/// ssh-agent, gpg-agent, …), which would be a way out of the sandbox.
+fn auto_mount_refusal(dir: &Path, host_home: &Path, data_root: &Path) -> Option<String> {
+    let canon_of = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let dir = canon_of(dir);
+    let home = canon_of(host_home);
+    if home.starts_with(&dir) {
+        return Some("it is the host home directory or contains it".into());
+    }
+    if canon_of(data_root).starts_with(&dir) {
+        return Some(
+            "it contains sandbox-claude's data root (isolated Claude accounts, proxy state)".into(),
+        );
+    }
+    if let Some(rel) = SENSITIVE_HOME_DIRS
+        .iter()
+        .find(|rel| home.join(rel).starts_with(&dir))
+    {
+        return Some(format!("it contains `~/{rel}`"));
+    }
+    if dir.starts_with("/run/user") && dir.components().count() <= 4 {
+        return Some(
+            "it is the user runtime directory (session bus, agent and display sockets)".into(),
+        );
+    }
+    if let Ok(entries) = fs::read_dir(&dir) {
+        use std::os::unix::fs::FileTypeExt;
+        if let Some(socket) = entries
+            .flatten()
+            .take(4096)
+            .find(|e| e.file_type().is_ok_and(|t| t.is_socket()))
+        {
+            return Some(format!(
+                "it contains the Unix socket `{}`, which stays connectable through a read-only mount",
+                socket.file_name().to_string_lossy()
+            ));
+        }
+    }
+    None
+}
+
 fn push_unique(entries: &mut Vec<String>, path: PathBuf) {
     let s = path.to_string_lossy().into_owned();
     if !entries.iter().any(|e| e == &s) {
@@ -85,11 +157,12 @@ pub struct SandboxSpec {
     pub shared_tun_holder_pid: Option<u32>,
     /// Optional shared resolv.conf path managed by the shared egress daemon.
     pub shared_resolv_conf: Option<PathBuf>,
-    /// True only for `sandbox-claude login --browser-callback` so host browser can reach localhost callback.
-    pub allow_host_loopback_login: bool,
     pub toolchains: Vec<ToolchainMount>,
     /// Persistent virtual device identity used on Linux when `config.privacy.enabled` is true.
     pub device_profile: Option<DeviceProfile>,
+    /// Git metadata guard prepared by [`run_sandbox`] right before launch; plan builders inspect
+    /// the workspace themselves when it is absent (diagnostics, tests).
+    pub workspace_guard: Option<std::sync::Arc<workspace_guard::WorkspaceGuard>>,
 }
 
 impl SandboxSpec {
@@ -104,7 +177,6 @@ impl SandboxSpec {
         proxy_token: Option<String>,
         shared_tun_holder_pid: Option<u32>,
         shared_resolv_conf: Option<PathBuf>,
-        allow_host_loopback_login: bool,
     ) -> Result<Self> {
         let workspace = std::fs::canonicalize(&workspace).with_context(|| {
             format!(
@@ -125,10 +197,10 @@ impl SandboxSpec {
             Vec::new()
         };
 
-        let device_profile = if (cfg!(target_os = "linux") && config.privacy.enabled)
-            || (cfg!(target_os = "macos") && config.macos.backend == MacOsBackend::Microvm)
-        {
-            Some(load_or_create_profile(&paths.sandbox_home)?)
+        let device_profile = if uses_device_profile(&config) {
+            let profile = load_or_create_profile(&paths.sandbox_home)?;
+            sync_sandbox_home_guest_home(&paths.sandbox_home, &config, &profile);
+            Some(profile)
         } else {
             None
         };
@@ -144,9 +216,49 @@ impl SandboxSpec {
             proxy_token,
             shared_tun_holder_pid,
             shared_resolv_conf,
-            allow_host_loopback_login,
             toolchains,
             device_profile,
+            workspace_guard: None,
+        })
+    }
+
+    /// Like [`SandboxSpec::build`] but free of side effects (no device profile is created or
+    /// migrated), for diagnostics such as `sc doctor` that only inspect the launch plan's bind
+    /// sources. Guest destinations fall back to the non-masked defaults.
+    pub fn build_for_inspection(
+        workspace: PathBuf,
+        paths: GatePaths,
+        target: SandboxTarget,
+        config: Config,
+    ) -> Result<Self> {
+        let workspace = std::fs::canonicalize(&workspace).with_context(|| {
+            format!(
+                "failed to canonicalize workspace directory {}",
+                workspace.display()
+            )
+        })?;
+        let host_home = dirs::home_dir()
+            .and_then(|h| std::fs::canonicalize(&h).ok().or(Some(h)))
+            .context("unable to determine host home directory")?;
+        let toolchains = if config.filesystem.auto_mount_toolchains {
+            discover_user_toolchains(&host_home)
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            workspace,
+            host_home,
+            paths,
+            target,
+            config,
+            proxy_unix_sock: None,
+            proxy_tcp_port: None,
+            proxy_token: None,
+            shared_tun_holder_pid: None,
+            shared_resolv_conf: None,
+            toolchains,
+            device_profile: None,
+            workspace_guard: None,
         })
     }
 
@@ -169,6 +281,15 @@ impl SandboxSpec {
     pub fn resolve_toolchain_mounts(&self, remap_paths: bool) -> Vec<ResolvedToolchainMount> {
         let mut out = Vec::with_capacity(self.toolchains.len());
         for (idx, tc) in self.toolchains.iter().enumerate() {
+            if let Some(reason) =
+                auto_mount_refusal(&tc.host_path, &self.host_home, &self.paths.data_root)
+            {
+                eprintln!(
+                    "[sandbox-claude] warning: not mounting toolchain directory `{}`: {reason}",
+                    tc.host_path.display()
+                );
+                continue;
+            }
             if !remap_paths {
                 out.push(ResolvedToolchainMount {
                     host_path: tc.host_path.clone(),
@@ -293,6 +414,14 @@ impl SandboxSpec {
                 raw_path.starts_with("/run/user") || canon.starts_with("/run/user");
             if raw_rel.is_some() || canon_rel.is_some() || under_run_user {
                 if !self.config.filesystem.auto_mount_toolchains {
+                    continue;
+                }
+                if let Some(reason) =
+                    auto_mount_refusal(&canon, &self.host_home, &self.paths.data_root)
+                {
+                    eprintln!(
+                        "[sandbox-claude] warning: not mounting host PATH entry `{raw}`: {reason}"
+                    );
                     continue;
                 }
                 let guest_path = if !remap_paths {
@@ -494,10 +623,9 @@ impl SandboxSpec {
             );
         }
 
-        if !self.allow_host_loopback_login {
-            // Trigger native URL + paste-code OAuth flow if user runs `/login` inside sandbox
-            envs.insert("BROWSER".to_string(), "none".to_string());
-        }
+        // Native URL + paste-code OAuth flow (`/login` inside the sandbox): the host browser can
+        // never reach a localhost callback inside the sandbox's network namespace.
+        envs.insert("BROWSER".to_string(), "none".to_string());
 
         // Clear any host proxy vars that might have snuck in via passthrough
         for k in [
@@ -512,6 +640,52 @@ impl SandboxSpec {
         }
 
         envs
+    }
+}
+
+/// True when this configuration actually uses a persistent virtual device identity, i.e. when the
+/// backends mount the sandbox home at a synthetic guest `$HOME` (`/home/<virtual user>`).
+///
+/// The macOS Seatbelt backend has no mount namespace and never loads a device profile, so it has
+/// no guest home to keep in sync.
+pub fn uses_device_profile(config: &Config) -> bool {
+    (cfg!(target_os = "linux") && config.privacy.enabled)
+        || (cfg!(target_os = "macos") && config.macos.backend == MacOsBackend::Microvm)
+}
+
+/// Guest `$HOME` the backends mount the sandbox home at for this configuration.
+///
+/// Mirrors [`linux::resolve_guest_paths`] (Linux) and `macos_vm::resolve_vm_hardware` (macOS
+/// MicroVM).
+pub fn effective_guest_home(config: &Config, profile: &DeviceProfile) -> String {
+    if cfg!(target_os = "macos") || (config.privacy.enabled && config.privacy.mask_os_identity) {
+        profile.guest_home()
+    } else {
+        linux::DEFAULT_GUEST_SANDBOX_HOME.to_string()
+    }
+}
+
+/// Re-points stale absolute guest-`$HOME` references inside the sandbox home (e.g. the
+/// `~/.local/bin/claude` symlink a previous virtual user installed) at the guest home this launch
+/// actually uses, so a rotated device fingerprint does not orphan them. Never fatal: problems only
+/// warn on stderr.
+fn sync_sandbox_home_guest_home(sandbox_home: &Path, config: &Config, profile: &DeviceProfile) {
+    let guest_home = effective_guest_home(config, profile);
+    match guest_home_migration::sync_guest_home_references(sandbox_home, &guest_home, None) {
+        Ok(sync) => {
+            if let Some(summary) = sync.summary() {
+                eprintln!("[sandbox-claude] note: {summary}");
+            }
+            if sync.failures > 0 {
+                eprintln!(
+                    "[sandbox-claude] warning: {} sandbox home entr(y/ies) could not be migrated to `{guest_home}`",
+                    sync.failures
+                );
+            }
+        }
+        Err(err) => eprintln!(
+            "[sandbox-claude] warning: failed to migrate sandbox home references to `{guest_home}`: {err:#}"
+        ),
     }
 }
 
@@ -899,6 +1073,50 @@ fn warn_on_risky_mount_source(host: &Path, host_home: &Path, data_root: &Path, l
     }
 }
 
+/// Warns about mounts that keep their host path inside the sandbox while the rest of the host home
+/// is remapped (`[privacy] virtual_workspace`): such a path shows the real home directory, and with
+/// it the host username, to everything running in the sandbox. Also applies the usual risky-source
+/// warnings to the legacy `extra_ro_binds`.
+pub(crate) fn warn_on_same_path_mounts(spec: &SandboxSpec, remap_paths: bool) {
+    let home = fs::canonicalize(&spec.host_home).unwrap_or_else(|_| spec.host_home.clone());
+    let under_home = |p: &Path| {
+        fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .starts_with(&home)
+    };
+    for extra in &spec.config.filesystem.extra_ro_binds {
+        let expanded = match extra.strip_prefix("~/") {
+            Some(rest) => spec.host_home.join(rest),
+            None => PathBuf::from(extra),
+        };
+        if !expanded.exists() {
+            continue;
+        }
+        warn_on_risky_mount_source(
+            &expanded,
+            &spec.host_home,
+            &spec.paths.data_root,
+            "filesystem.extra_ro_binds",
+        );
+        if remap_paths && under_home(&expanded) {
+            eprintln!(
+                "[sandbox-claude] warning: filesystem.extra_ro_binds mounts `{}` at its host path, so the real home directory (and username) is visible inside the sandbox; use a [[filesystem.mounts]] entry with a `guest` path instead",
+                expanded.display()
+            );
+        }
+    }
+    if let SandboxTarget::Claude { resolved, .. } = &spec.target {
+        for dir in &resolved.extra_ro_dirs {
+            if remap_paths && under_home(dir) {
+                eprintln!(
+                    "[sandbox-claude] warning: the npm-installed Claude Code package (`{}`) is mounted at its host path, so the real home directory (and username) is visible inside the sandbox; the native installer avoids this",
+                    dir.display()
+                );
+            }
+        }
+    }
+}
+
 /// Resolves `[filesystem.mounts]` entries into concrete host/guest path pairs.
 ///
 /// - `enabled = false` entries are skipped silently.
@@ -1010,9 +1228,9 @@ mod tests {
             proxy_token: None,
             shared_tun_holder_pid: None,
             shared_resolv_conf: None,
-            allow_host_loopback_login: false,
             toolchains: vec![],
             device_profile: None,
+            workspace_guard: None,
         }
     }
 
@@ -1420,6 +1638,68 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Automatic mounts never expose the home itself, credential stores, the data root or host
+    /// sockets, whatever the host `PATH` or toolchain discovery comes up with.
+    #[test]
+    fn automatic_mounts_skip_credentials_data_root_and_sockets() {
+        let root = tmp("refuse");
+        let home = root.join("home");
+        let data = home.join(".local/share/sandbox-claude");
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        fs::create_dir_all(home.join(".ssh")).unwrap();
+        fs::create_dir_all(home.join("tools/bin")).unwrap();
+        fs::create_dir_all(home.join("agent")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let _agent = std::os::unix::net::UnixListener::bind(home.join("agent/s.sock")).unwrap();
+        let host_home = fs::canonicalize(&home).unwrap();
+        let data = fs::canonicalize(&data).unwrap();
+
+        let mut spec = env_spec(None, None, false);
+        spec.host_home = host_home.clone();
+        spec.paths.data_root = data.clone();
+
+        let host_path = [
+            host_home.clone(),
+            host_home.join(".local"),
+            host_home.join("agent"),
+            host_home.join(".local/bin"),
+            host_home.join("tools/bin"),
+        ]
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(":");
+        let plan = spec.map_host_path(&host_path, &[], Path::new("/home/sandbox"), &["/usr"], true);
+        let mounted: Vec<PathBuf> = plan.mounts.iter().map(|m| m.host_path.clone()).collect();
+        assert_eq!(
+            mounted,
+            [host_home.join(".local/bin"), host_home.join("tools/bin")],
+            "only directories without credentials, data root or sockets are mounted"
+        );
+        assert!(!plan.entries.iter().any(|e| e == "/var/local/toolchains"));
+
+        spec.toolchains = vec![
+            ToolchainMount {
+                host_path: host_home.clone(),
+                add_to_path: true,
+            },
+            ToolchainMount {
+                host_path: host_home.join(".local/bin"),
+                add_to_path: true,
+            },
+        ];
+        let resolved = spec.resolve_toolchain_mounts(true);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].host_path, host_home.join(".local/bin"));
+
+        for runtime in ["/run/user", "/run/user/1000"] {
+            assert!(auto_mount_refusal(Path::new(runtime), &host_home, &data).is_some());
+        }
+        assert!(auto_mount_refusal(&host_home.join(".local/bin"), &host_home, &data).is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn passwd_lookup_returns_an_absolute_login_shell() {
         if let Some(shell) = passwd_login_shell() {
@@ -1430,6 +1710,25 @@ mod tests {
 }
 
 pub async fn run_sandbox(spec: &SandboxSpec) -> Result<i32> {
+    // Snapshot the workspace's Git metadata before launch (creating a missing `hooks` / `config`
+    // so it can be mounted read-only, refusing symlinked metadata) and audit what the sandbox left
+    // behind afterwards, on every backend: new repositories, gitlinks and redirect files cannot be
+    // pre-mounted without creating them on the host.
+    let guard = if spec.config.filesystem.protect_git_hooks {
+        Some(std::sync::Arc::new(workspace_guard::prepare(&spec.workspace)?))
+    } else {
+        None
+    };
+    let mut spec = spec.clone();
+    spec.workspace_guard = guard.clone();
+    let result = run_sandbox_backend(&spec).await;
+    if let Some(guard) = guard {
+        guard.audit_after_session();
+    }
+    result
+}
+
+async fn run_sandbox_backend(spec: &SandboxSpec) -> Result<i32> {
     #[cfg(target_os = "linux")]
     {
         linux::run_bwrap_sandbox(spec).await

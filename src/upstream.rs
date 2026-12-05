@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -47,6 +47,85 @@ pub enum UpstreamKind {
         port: u16,
         auth_header: Option<String>,
     },
+}
+
+/// Which part of the egress path a failed dial points at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialFailure {
+    /// Refused by local policy (private / special-purpose address).
+    Blocked,
+    /// The configured upstream itself is unusable (proxy unreachable, greeting or authentication
+    /// failed, socket or interface binding failed): every target is affected.
+    Upstream,
+    /// Only this target failed: refused, unreachable, unresolvable, timed out or rejected by the
+    /// proxy. Sandboxed code chooses the targets, so these say nothing about the egress path and
+    /// must not count toward the kill-switch.
+    Target,
+}
+
+#[derive(Debug)]
+pub struct DialError {
+    pub failure: DialFailure,
+    pub error: anyhow::Error,
+}
+
+impl DialError {
+    fn blocked(error: anyhow::Error) -> Self {
+        Self {
+            failure: DialFailure::Blocked,
+            error,
+        }
+    }
+
+    fn upstream(error: anyhow::Error) -> Self {
+        Self {
+            failure: DialFailure::Upstream,
+            error,
+        }
+    }
+
+    fn target(error: anyhow::Error) -> Self {
+        Self {
+            failure: DialFailure::Target,
+            error,
+        }
+    }
+}
+
+impl std::fmt::Display for DialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl std::error::Error for DialError {}
+
+trait ClassifyDial<T> {
+    fn upstream_err(self) -> Result<T, DialError>;
+    fn target_err(self) -> Result<T, DialError>;
+}
+
+impl<T, E: Into<anyhow::Error>> ClassifyDial<T> for std::result::Result<T, E> {
+    fn upstream_err(self) -> Result<T, DialError> {
+        self.map_err(|e| DialError::upstream(e.into()))
+    }
+
+    fn target_err(self) -> Result<T, DialError> {
+        self.map_err(|e| DialError::target(e.into()))
+    }
+}
+
+fn push_socks5_ip(req: &mut Vec<u8>, ip: IpAddr) {
+    match ip {
+        IpAddr::V4(v4) => {
+            req.push(0x01);
+            req.extend_from_slice(&v4.octets());
+        }
+        IpAddr::V6(v6) => {
+            req.push(0x04);
+            req.extend_from_slice(&v6.octets());
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -144,18 +223,30 @@ impl UpstreamDialer {
     /// Connects to `target_host:target_port` strictly via the configured independent upstream.
     /// NEVER reads host proxy env vars and NEVER falls back to host direct when upstream is set.
     pub async fn connect(&self, target_host: &str, target_port: u16) -> Result<TcpStream> {
-        if self.block_private_ips {
-            if let Ok(ip) = target_host.parse::<IpAddr>() {
-                if is_private_or_special_ip(ip) {
-                    bail!("blocked private/special IP target: {}", ip);
-                }
-            }
+        self.connect_classified(target_host, target_port)
+            .await
+            .map_err(|e| e.error)
+    }
+
+    /// [`connect`](Self::connect) that also says which part of the path failed, so callers can
+    /// tell a broken upstream apart from one unreachable target (see [`DialFailure`]).
+    pub async fn connect_classified(
+        &self,
+        target_host: &str,
+        target_port: u16,
+    ) -> Result<TcpStream, DialError> {
+        if self.block_private_ips
+            && let Ok(ip) = target_host.parse::<IpAddr>()
+            && is_private_or_special_ip(ip)
+        {
+            return Err(DialError::blocked(anyhow!(
+                "blocked private/special IP target: {}",
+                ip
+            )));
         }
 
         match &self.kind {
-            UpstreamKind::Direct => {
-                self.connect_direct(target_host, target_port).await
-            }
+            UpstreamKind::Direct => self.connect_direct(target_host, target_port).await,
             UpstreamKind::Socks5 {
                 host,
                 port,
@@ -191,65 +282,91 @@ impl UpstreamDialer {
         }
     }
 
-    async fn connect_direct(&self, target_host: &str, target_port: u16) -> Result<TcpStream> {
+    async fn connect_direct(
+        &self,
+        target_host: &str,
+        target_port: u16,
+    ) -> Result<TcpStream, DialError> {
         let addrs: Vec<SocketAddr> = tokio::time::timeout(
             self.connect_timeout,
             tokio::net::lookup_host((target_host, target_port)),
         )
         .await
-        .context("DNS lookup timeout")??
+        .context("DNS lookup timeout")
+        .target_err()?
+        .target_err()?
         .collect();
 
         if addrs.is_empty() {
-            bail!("DNS resolution returned no addresses for {}", target_host);
+            return Err(DialError::target(anyhow!(
+                "DNS resolution returned no addresses for {}",
+                target_host
+            )));
         }
 
         let mut last_err = None;
         for addr in addrs {
             if self.block_private_ips && is_private_or_special_ip(addr.ip()) {
-                bail!(
+                return Err(DialError::blocked(anyhow!(
                     "blocked resolved private/special IP {} for host {}",
                     addr.ip(),
                     target_host
-                );
+                )));
             }
-            match self.dial_socket_addr(addr).await {
+            let socket = self.new_socket(addr)?;
+            match self.connect_socket(socket, addr).await {
                 Ok(stream) => return Ok(stream),
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to connect to {}", target_host)))
+        Err(DialError::target(last_err.unwrap_or_else(|| {
+            anyhow!("failed to connect to {}", target_host)
+        })))
     }
 
-    async fn dial_proxy_host(&self, proxy_host: &str, proxy_port: u16) -> Result<TcpStream> {
+    async fn dial_proxy_host(
+        &self,
+        proxy_host: &str,
+        proxy_port: u16,
+    ) -> Result<TcpStream, DialError> {
         let addrs: Vec<SocketAddr> = tokio::time::timeout(
             self.connect_timeout,
             tokio::net::lookup_host((proxy_host, proxy_port)),
         )
         .await
-        .context("upstream proxy DNS timeout")??
+        .context("upstream proxy DNS timeout")
+        .upstream_err()?
+        .upstream_err()?
         .collect();
 
         let mut last_err = None;
         for addr in addrs {
-            match self.dial_socket_addr(addr).await {
+            let socket = self.new_socket(addr)?;
+            match self.connect_socket(socket, addr).await {
                 Ok(s) => return Ok(s),
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| {
-            anyhow::anyhow!("failed to connect to upstream {}:{}", proxy_host, proxy_port)
-        }))
+        Err(DialError::upstream(last_err.unwrap_or_else(|| {
+            anyhow!("failed to connect to upstream {}:{}", proxy_host, proxy_port)
+        })))
     }
 
-    async fn dial_socket_addr(&self, addr: SocketAddr) -> Result<TcpStream> {
+    /// A socket for `addr`, bound to the configured interface. Failing here breaks every dial.
+    fn new_socket(&self, addr: SocketAddr) -> Result<TcpSocket, DialError> {
         let socket = match addr {
-            SocketAddr::V4(_) => TcpSocket::new_v4()?,
-            SocketAddr::V6(_) => TcpSocket::new_v6()?,
-        };
-        if !self.bind_interface.is_empty() {
-            bind_socket_to_interface(&socket, &self.bind_interface, addr.is_ipv6())?;
+            SocketAddr::V4(_) => TcpSocket::new_v4(),
+            SocketAddr::V6(_) => TcpSocket::new_v6(),
         }
+        .upstream_err()?;
+        if !self.bind_interface.is_empty() {
+            bind_socket_to_interface(&socket, &self.bind_interface, addr.is_ipv6())
+                .upstream_err()?;
+        }
+        Ok(socket)
+    }
+
+    async fn connect_socket(&self, socket: TcpSocket, addr: SocketAddr) -> Result<TcpStream> {
         let stream = tokio::time::timeout(self.connect_timeout, socket.connect(addr))
             .await
             .context("TCP connect timeout")??;
@@ -267,10 +384,27 @@ impl UpstreamDialer {
         remote_dns: bool,
         target_host: &str,
         target_port: u16,
-    ) -> Result<TcpStream> {
+    ) -> Result<TcpStream, DialError> {
         let mut stream = self.dial_proxy_host(proxy_host, proxy_port).await?;
+        // Greeting and authentication involve no target: a failure means the proxy is unusable.
+        self.socks5_handshake(&mut stream, username, password)
+            .await
+            .upstream_err()?;
+        let req = self
+            .socks5_connect_request(remote_dns, target_host, target_port)
+            .await?;
+        stream.write_all(&req).await.upstream_err()?;
+        // Everything from here on answers for this one target (refused, unreachable, timed out).
+        self.socks5_connect_reply(&mut stream).await.target_err()?;
+        Ok(stream)
+    }
 
-        // 1. Greeting
+    async fn socks5_handshake(
+        &self,
+        stream: &mut TcpStream,
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<()> {
         let has_auth = username.is_some();
         if has_auth {
             stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await?;
@@ -312,54 +446,53 @@ impl UpstreamDialer {
             0xff => bail!("SOCKS5 server rejected all authentication methods"),
             m => bail!("unsupported SOCKS5 auth method: {}", m),
         }
+        Ok(())
+    }
 
-        // 2. CONNECT request
+    async fn socks5_connect_request(
+        &self,
+        remote_dns: bool,
+        target_host: &str,
+        target_port: u16,
+    ) -> Result<Vec<u8>, DialError> {
         let mut req = Vec::with_capacity(64);
         req.extend_from_slice(&[0x05, 0x01, 0x00]); // VER, CMD=CONNECT, RSV
 
         if let Ok(ip) = target_host.parse::<IpAddr>() {
-            match ip {
-                IpAddr::V4(v4) => {
-                    req.push(0x01);
-                    req.extend_from_slice(&v4.octets());
-                }
-                IpAddr::V6(v6) => {
-                    req.push(0x04);
-                    req.extend_from_slice(&v6.octets());
-                }
-            }
+            push_socks5_ip(&mut req, ip);
         } else if remote_dns {
             let domain = target_host.as_bytes();
             if domain.len() > 255 {
-                bail!("target hostname too long for SOCKS5h");
+                return Err(DialError::target(anyhow!(
+                    "target hostname too long for SOCKS5h"
+                )));
             }
             req.push(0x03); // ATYP=DOMAINNAME (remote DNS resolution!)
             req.push(domain.len() as u8);
             req.extend_from_slice(domain);
         } else {
             // socks5:// local resolution
-            let mut resolved = tokio::net::lookup_host((target_host, target_port)).await?;
+            let mut resolved = tokio::net::lookup_host((target_host, target_port))
+                .await
+                .target_err()?;
             let addr = resolved
                 .next()
-                .context("DNS lookup returned empty for socks5 target")?;
+                .context("DNS lookup returned empty for socks5 target")
+                .target_err()?;
             if self.block_private_ips && is_private_or_special_ip(addr.ip()) {
-                bail!("blocked private IP {} for {}", addr.ip(), target_host);
+                return Err(DialError::blocked(anyhow!(
+                    "blocked private IP {} for {}",
+                    addr.ip(),
+                    target_host
+                )));
             }
-            match addr.ip() {
-                IpAddr::V4(v4) => {
-                    req.push(0x01);
-                    req.extend_from_slice(&v4.octets());
-                }
-                IpAddr::V6(v6) => {
-                    req.push(0x04);
-                    req.extend_from_slice(&v6.octets());
-                }
-            }
+            push_socks5_ip(&mut req, addr.ip());
         }
         req.extend_from_slice(&target_port.to_be_bytes());
-        stream.write_all(&req).await?;
+        Ok(req)
+    }
 
-        // 3. CONNECT response
+    async fn socks5_connect_reply(&self, stream: &mut TcpStream) -> Result<()> {
         let mut hdr = [0u8; 4];
         tokio::time::timeout(self.connect_timeout, stream.read_exact(&mut hdr))
             .await
@@ -384,8 +517,7 @@ impl UpstreamDialer {
             }
             atyp => bail!("invalid SOCKS5 reply ATYP: {}", atyp),
         }
-
-        Ok(stream)
+        Ok(())
     }
 
     async fn connect_via_http_proxy(
@@ -395,7 +527,7 @@ impl UpstreamDialer {
         auth_header: Option<&str>,
         target_host: &str,
         target_port: u16,
-    ) -> Result<TcpStream> {
+    ) -> Result<TcpStream, DialError> {
         let mut stream = self.dial_proxy_host(proxy_host, proxy_port).await?;
         let authority = format_host_port(target_host, target_port);
         let mut req = format!(
@@ -406,21 +538,34 @@ impl UpstreamDialer {
             req.push_str(&format!("Proxy-Authorization: {}\r\n", auth));
         }
         req.push_str("\r\n");
-        stream.write_all(req.as_bytes()).await?;
+        stream.write_all(req.as_bytes()).await.upstream_err()?;
 
+        // The proxy answers after dialing the target, so the answer concerns this one target —
+        // except for a rejection of our own credentials.
         let mut reader = BufReader::new(stream);
         let mut status_line = String::new();
         tokio::time::timeout(self.connect_timeout, reader.read_line(&mut status_line))
             .await
-            .context("HTTP upstream CONNECT timeout")??;
+            .context("HTTP upstream CONNECT timeout")
+            .target_err()?
+            .target_err()?;
         let parts: Vec<&str> = status_line.split_whitespace().collect();
+        if parts.get(1) == Some(&"407") {
+            return Err(DialError::upstream(anyhow!(
+                "HTTP upstream rejected the proxy credentials: {}",
+                status_line.trim()
+            )));
+        }
         if parts.len() < 2 || !parts[1].starts_with('2') {
-            bail!("HTTP upstream CONNECT rejected: {}", status_line.trim());
+            return Err(DialError::target(anyhow!(
+                "HTTP upstream CONNECT rejected: {}",
+                status_line.trim()
+            )));
         }
         // Drain response headers
         loop {
             let mut line = String::new();
-            reader.read_line(&mut line).await?;
+            reader.read_line(&mut line).await.target_err()?;
             if line == "\r\n" || line == "\n" || line.is_empty() {
                 break;
             }
@@ -428,12 +573,26 @@ impl UpstreamDialer {
         Ok(reader.into_inner())
     }
 
-    /// Lightweight health probe dialed strictly through the independent upstream.
+    /// End-to-end health probe: dials `target` (`host:port` of a TLS server) through the
+    /// upstream, sends a TLS ClientHello and requires a ServerHello back.
+    ///
+    /// A bare TCP connect proves nothing behind a local proxy sidecar: xray and most tunnel
+    /// protocols (vless / trojan / shadowsocks) report the SOCKS CONNECT as successful before the
+    /// remote side has even been reached. Only an answer from the target itself shows that the
+    /// whole path works.
     pub async fn probe_target(&self, target: &str) -> Result<()> {
         let (host, port) = split_host_port(target, 443)?;
-        let mut stream = self.connect(&host, port).await?;
-        let _ = stream.shutdown().await;
-        Ok(())
+        let budget = self.connect_timeout * 3;
+        let probe = async {
+            let mut stream = self.connect(&host, port).await?;
+            crate::probe::verify_tls_server_hello(&mut stream, &host, self.connect_timeout)
+                .await?;
+            let _ = stream.shutdown().await;
+            Ok(())
+        };
+        tokio::time::timeout(budget, probe)
+            .await
+            .with_context(|| format!("end-to-end probe to {} timed out", target))?
     }
 
     /// Fetches the current public egress IP through the dedicated upstream via plain HTTP.
@@ -629,5 +788,153 @@ mod tests {
         assert!(is_private_or_special_ip("::1".parse().unwrap()));
         assert!(!is_private_or_special_ip("1.1.1.1".parse().unwrap()));
         assert!(!is_private_or_special_ip("160.79.104.10".parse().unwrap()));
+    }
+    #[derive(Clone, Copy)]
+    enum AfterConnect {
+        /// Close right after acknowledging CONNECT, like xray whose remote end is down.
+        Close,
+        /// Answer the ClientHello with a ServerHello, like a reachable TLS server.
+        ServerHello,
+    }
+
+    /// Minimal SOCKS5 server answering every CONNECT with `reply`; it accepts the credentials
+    /// `u` / `p` only when `accept_auth` is set.
+    async fn fake_socks5(reply: u8, accept_auth: bool, after: AfterConnect) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut head = [0u8; 2];
+                    s.read_exact(&mut head).await?;
+                    let mut methods = vec![0u8; head[1] as usize];
+                    s.read_exact(&mut methods).await?;
+                    if methods.contains(&0x02) {
+                        s.write_all(&[0x05, 0x02]).await?;
+                        let mut v = [0u8; 2];
+                        s.read_exact(&mut v).await?;
+                        let mut user = vec![0u8; v[1] as usize + 1];
+                        s.read_exact(&mut user).await?;
+                        let mut pass = vec![0u8; user[v[1] as usize] as usize];
+                        s.read_exact(&mut pass).await?;
+                        let ok = accept_auth && &user[..v[1] as usize] == b"u" && pass == b"p";
+                        s.write_all(&[0x01, if ok { 0x00 } else { 0x01 }]).await?;
+                        if !ok {
+                            return Ok(());
+                        }
+                    } else {
+                        s.write_all(&[0x05, 0x00]).await?;
+                    }
+                    let mut req = [0u8; 4];
+                    s.read_exact(&mut req).await?;
+                    let rest = match req[3] {
+                        0x01 => 6,
+                        0x04 => 18,
+                        _ => {
+                            let mut len = [0u8; 1];
+                            s.read_exact(&mut len).await?;
+                            len[0] as usize + 2
+                        }
+                    };
+                    let mut skip = vec![0u8; rest];
+                    s.read_exact(&mut skip).await?;
+                    s.write_all(&[0x05, reply, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await?;
+                    if reply == 0x00 && matches!(after, AfterConnect::ServerHello) {
+                        let mut hdr = [0u8; 5];
+                        s.read_exact(&mut hdr).await?;
+                        let mut hello = vec![0u8; u16::from_be_bytes([hdr[3], hdr[4]]) as usize];
+                        s.read_exact(&mut hello).await?;
+                        s.write_all(&[0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0x00, 0x00, 0x00])
+                            .await?;
+                        let mut sink = [0u8; 64];
+                        let _ = s.read(&mut sink).await;
+                    }
+                    Ok::<(), std::io::Error>(())
+                });
+            }
+        });
+        port
+    }
+
+    async fn fake_http_proxy(status_line: &'static str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(s);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                    }
+                    let reply = format!("{status_line}\r\nContent-Length: 0\r\n\r\n");
+                    let _ = reader.get_mut().write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        port
+    }
+
+    async fn closed_port() -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    fn dialer(upstream: &str) -> UpstreamDialer {
+        let mut d = UpstreamDialer::from_config(upstream, "", false).unwrap();
+        d.connect_timeout = Duration::from_secs(3);
+        d
+    }
+
+    async fn failure_of(d: &UpstreamDialer, host: &str, port: u16) -> DialFailure {
+        d.connect_classified(host, port).await.unwrap_err().failure
+    }
+
+    #[tokio::test]
+    async fn dial_failures_are_attributed_to_the_upstream_or_to_the_target() {
+        let refusing = fake_socks5(0x05, true, AfterConnect::Close).await;
+        let d = dialer(&format!("socks5h://127.0.0.1:{refusing}"));
+        assert_eq!(failure_of(&d, "claude.ai", 81).await, DialFailure::Target);
+
+        let picky = fake_socks5(0x00, false, AfterConnect::Close).await;
+        let d = dialer(&format!("socks5h://u:p@127.0.0.1:{picky}"));
+        assert_eq!(failure_of(&d, "claude.ai", 443).await, DialFailure::Upstream);
+
+        let gone = closed_port().await;
+        let d = dialer(&format!("socks5h://127.0.0.1:{gone}"));
+        assert_eq!(failure_of(&d, "claude.ai", 443).await, DialFailure::Upstream);
+
+        let bad_gateway = fake_http_proxy("HTTP/1.1 502 Bad Gateway").await;
+        let d = dialer(&format!("http://127.0.0.1:{bad_gateway}"));
+        assert_eq!(failure_of(&d, "claude.ai", 81).await, DialFailure::Target);
+
+        let auth_required = fake_http_proxy("HTTP/1.1 407 Proxy Authentication Required").await;
+        let d = dialer(&format!("http://127.0.0.1:{auth_required}"));
+        assert_eq!(failure_of(&d, "claude.ai", 443).await, DialFailure::Upstream);
+
+        let d = dialer("");
+        assert_eq!(failure_of(&d, "127.0.0.1", gone).await, DialFailure::Target);
+
+        let mut d = dialer("");
+        d.block_private_ips = true;
+        assert_eq!(failure_of(&d, "10.0.0.1", 443).await, DialFailure::Blocked);
+    }
+
+    #[tokio::test]
+    async fn probe_requires_an_answer_from_the_far_side() {
+        let remote_down = fake_socks5(0x00, true, AfterConnect::Close).await;
+        let d = dialer(&format!("socks5h://127.0.0.1:{remote_down}"));
+        assert!(
+            d.connect("api.anthropic.com", 443).await.is_ok(),
+            "a bare dial through such a sidecar looks healthy"
+        );
+        assert!(d.probe_target("api.anthropic.com:443").await.is_err());
+
+        let healthy = fake_socks5(0x00, true, AfterConnect::ServerHello).await;
+        let d = dialer(&format!("socks5h://u:p@127.0.0.1:{healthy}"));
+        d.probe_target("api.anthropic.com:443").await.unwrap();
     }
 }

@@ -191,6 +191,10 @@ pub struct NetworkConfig {
     pub mode: NetworkMode,
     /// Share a single background network egress daemon (one `tun0` netns + one sidecar + one kill-switch)
     /// across all sandbox-claude instances (default: true).
+    ///
+    /// Sharing the egress also shares the network namespace: every sandbox (across accounts) can
+    /// reach the others' loopback listeners and abstract Unix sockets. `false` gives each session
+    /// its own `tun0` netns.
     pub shared_egress: bool,
     /// Sandbox-side network stack: "proxy" (HTTP+SOCKS5, Linux+macOS) or "tun" (rootless tun0, Linux).
     pub stack: SandboxNetStack,
@@ -220,9 +224,12 @@ pub struct KillSwitchConfig {
     pub watch_host_network: bool,
     /// Periodic upstream health probe interval in seconds (0 = disable periodic probe).
     pub probe_interval_sec: u64,
-    /// Number of consecutive probe/request failures before tripping the kill-switch.
+    /// Consecutive failures before tripping the kill-switch: either of the upstream hop (proxy
+    /// unreachable, handshake or authentication failed) or of the end-to-end probe. A single
+    /// target refusing or timing out never counts.
     pub max_consecutive_failures: u32,
-    /// Optional TCP probe target (host:port) dialed through upstream when probing.
+    /// TLS endpoint (host:port) for the end-to-end probe: a ClientHello goes out through the
+    /// upstream and a ServerHello must come back. Runs every max(probe_interval_sec, 30) seconds.
     pub probe_target: String,
     /// Lock initial egress IP on startup and trip if it drifts (uses egress_check_url).
     pub pin_egress_ip: bool,
@@ -1217,6 +1224,8 @@ mode = {mode}
 
 # 所有 sandbox-claude 实例是否共用同一个后台出口守护进程（单份 tun0 + 单份 Sidecar + 单份 Kill-Switch）
 # true（推荐）：多开 Claude Code 窗口共用一个 tun0 出口，省资源、秒启动、一键统一断网/热重载
+# ⚠️ 共用出口 = 共用同一个网络命名空间：所有沙盒（含不同账号）的 127.0.0.1 监听端口与
+#    abstract Unix socket 互相可达。需要账号/项目间网络隔离时设为 false（每个会话独立 tun0）。
 shared_egress = {shared_egress}
 
 # 沙盒网络栈（启动强门禁要求必须配置为 "tun" 才允许启动）：
@@ -1287,11 +1296,12 @@ binary = {sidecar_binary}
 # 沙盒专属代理配置文件路径（建议放在 ~/.config/sandbox-claude/proxies/ 下，内含各引擎示例文件）
 config = {sidecar_config}
 
-# 仅当 sanitize_config = false 时需要手动指定 Sidecar 暴露的本地代理地址（如 "socks5h://127.0.0.1:10808"）
+# 仅当 sanitize_config = false 时需要手动指定 Sidecar 暴露的本地代理地址（如 "socks5h://127.0.0.1:10808"）。
+# 本机任何进程都能连 127.0.0.1：请在 Sidecar 入站上开启认证，并把凭据写进 URL（socks5h://用户名:密码@127.0.0.1:10808）
 inbound_url = {sidecar_inbound_url}
 
 # 自动净化代理配置副本（强烈推荐 true）：
-# 自动移除宿主机 TUN / 局域网端口 / 控制面板，改写为临时随机 127.0.0.1 SOCKS5 入站，绝不与宿主机冲突
+# 自动移除宿主机 TUN / 局域网端口 / 控制面板，改写为临时随机 127.0.0.1 SOCKS5 入站（每次启动随机用户名 / 密码），绝不与宿主机冲突
 sanitize_config = {sidecar_sanitize}
 
 # 是否自动将 Sidecar 底层出站绑定到宿主机物理网卡 IP（零 root，绕过宿主机全局 TUN 如 singbox_tun/Clash TUN 的流量劫持）
@@ -1311,13 +1321,16 @@ enabled = {ks_enabled}
 # 是否监听宿主机 OS 网卡/IP/路由变动事件（Linux Netlink / macOS PF_ROUTE），波动时毫秒级切断沙盒网
 watch_host_network = {ks_watch_host}
 
-# 后台上游健康探活与 Sidecar 存活巡检间隔（秒；0 表示关闭定时探活）
+# Sidecar 存活巡检间隔（秒；0 表示关闭定时巡检与探活）。端到端 TLS 探活取 max(本值, 30) 秒，
+# 失败后按本值加密重试；开启 pin_egress_ip 时每个间隔查询一次出口 IP
 probe_interval_sec = {ks_probe_interval}
 
-# 连续探活或代理拨号失败多少次后触发断网熔断
+# 连续失败多少次后触发断网熔断：Gate 连不上上游代理 / 握手或认证失败，或端到端探活失败。
+# 单个目标被拒绝、超时、解析失败不计入（目标由沙盒决定，且说明不了出口是否健康）
 max_consecutive_failures = {ks_max_failures}
 
-# 定时探活测试目标（host:port，严格经由独立上游拨号）
+# 端到端探活目标（host:port，须为 TLS 服务）：经独立上游发送 TLS ClientHello，必须收到 ServerHello。
+# 只连通 TCP 不算数——xray 等 Sidecar 在远端还没连上时就会回复 SOCKS CONNECT 成功
 probe_target = {ks_probe_target}
 
 # 是否锁定启动时的公网出口 IP；若出口 IP 漂移则立刻熔断（需配合 egress_check_url）
@@ -1336,10 +1349,12 @@ cooldown_sec = {ks_cooldown}
 
 
 [filesystem]
-# 是否将工作区 `.git/hooks` 强制设为只读，防止沙盒内写入恶意 Git Hook 逃逸到宿主机
+# Git 逃逸防护：`.git`（含子模块 / 工作树）的 config / hooks 只读挂载，退出后审计并隔离沙盒新建的
+# 嵌套仓库、gitlink 与重定向文件，防止宿主机下一次 `git status` 执行沙盒写入的命令
 protect_git_hooks = {protect_git_hooks}
 
-# 额外只读挂载到沙盒内的宿主机路径列表（支持 `~/...`）
+# 旧版：额外只读挂载到沙盒内的宿主机路径列表（支持 `~/...`），按宿主机原路径挂载，
+# 会让沙盒看到真实家目录路径；新配置请改用下方可指定 guest 路径的 [[filesystem.mounts]]
 extra_ro_binds = {extra_ro_binds}
 
 # 工作区内需要屏蔽隐藏的相对路径（文件映射为 /dev/null，目录覆盖为空 tmpfs，例如 [".env", "secrets/"]）

@@ -658,16 +658,27 @@ mod linux_impl {
         if domain.is_empty() {
             return None;
         }
+        // Names with bytes outside letters / digits / `-` / `_` never become Fake-IP mappings
+        // (and later Gate targets or log entries): answer NXDOMAIN.
+        let valid_name = crate::proxy::is_valid_hostname(&domain);
 
         let mut resp = Vec::with_capacity(q_end + 32);
         // Transaction ID
         resp.extend_from_slice(&query[0..2]);
-        // Flags: QR=1, Opcode=0, AA=0, TC=0, RD=copied, RA=1, RCODE=0
+        // Flags: QR=1, Opcode=0, AA=0, TC=0, RD=copied, RA=1, RCODE=0 (3 = NXDOMAIN)
         let rd = query[2] & 0x01;
         resp.push(0x80 | rd);
-        resp.push(0x80);
+        resp.push(if valid_name { 0x80 } else { 0x83 });
         // QDCOUNT = 1
         resp.extend_from_slice(&1u16.to_be_bytes());
+
+        if !valid_name {
+            resp.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+            resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+            resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+            resp.extend_from_slice(&query[12..q_end]);
+            return Some(resp);
+        }
 
         if qtype == 1 && qclass == 1 {
             // A record -> return Fake-IPv4
@@ -728,6 +739,27 @@ mod linux_impl {
                 table.lookup_domain(fake_ip).as_deref(),
                 Some("api.anthropic.com")
             );
+        }
+
+        #[test]
+        fn fake_dns_answers_nxdomain_for_names_with_invalid_bytes() {
+            let table = FakeDnsTable::from_cidr("198.18.0.0/15").unwrap();
+            let mut query = vec![
+                0x0A, 0x0B, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ];
+            for label in [&b"claude\x1b[31m"[..], b"ai"] {
+                query.push(label.len() as u8);
+                query.extend_from_slice(label);
+            }
+            query.push(0);
+            query.extend_from_slice(&1u16.to_be_bytes()); // QTYPE=A
+            query.extend_from_slice(&1u16.to_be_bytes());
+
+            let reply = build_fake_dns_reply(&query, &table).unwrap();
+            assert_eq!(&reply[0..2], &[0x0A, 0x0B]);
+            assert_eq!(reply[3] & 0x0F, 3); // RCODE=NXDOMAIN
+            assert_eq!(u16::from_be_bytes([reply[6], reply[7]]), 0); // ANCOUNT=0
+            assert!(table.lookup_domain(Ipv4Addr::new(198, 18, 0, 1)).is_none());
         }
 
         #[test]

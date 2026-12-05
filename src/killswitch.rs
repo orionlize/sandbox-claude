@@ -139,6 +139,9 @@ impl KillSwitch {
         }
     }
 
+    /// Counts a failure of the upstream hop itself (proxy unreachable, greeting or authentication
+    /// failed). Never feed per-target dial results in here: sandboxed code chooses the targets, so
+    /// a closed port would let any sandbox cut the shared egress for everyone.
     pub fn record_upstream_failure(&self, detail: &str) {
         if !self.enabled {
             return;
@@ -182,6 +185,10 @@ impl KillSwitch {
         if !self.enabled {
             return 0;
         }
+        // Reasons can quote names or errors that originate in the sandbox; they end up in the
+        // log, in status output and on the terminal.
+        let reason = crate::proxy::sanitize_log_text(reason);
+        let reason = reason.as_ref();
         self.tripped.store(true, Ordering::Release);
 
         let (killed, was_already_tripped) = if let Ok(mut guard) = self.inner.lock() {
@@ -277,7 +284,14 @@ impl KillSwitch {
             .open(&path)
         {
             let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-            let _ = writeln!(f, "{} [{}] killed={} reason={}", ts, event, killed, reason);
+            let _ = writeln!(
+                f,
+                "{} [{}] killed={} reason={}",
+                ts,
+                event,
+                killed,
+                crate::proxy::sanitize_log_text(reason)
+            );
         }
     }
 }

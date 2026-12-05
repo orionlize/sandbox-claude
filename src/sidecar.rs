@@ -15,13 +15,22 @@ use url::Url;
 pub struct SidecarHandle {
     pub engine: SidecarEngine,
     pub binary_path: PathBuf,
+    /// URL the Gate dials, including the inbound's per-start credentials. Never print it: use
+    /// [`display_url`](Self::display_url) for logs, labels and status output.
     pub upstream_url: String,
+    /// `upstream_url` without credentials.
+    pub display_url: String,
     pub log_path: PathBuf,
     temp_config_path: Option<PathBuf>,
     child: Option<Child>,
 }
 
 impl SidecarHandle {
+    /// Dialer label shown in egress logs and status output (never contains credentials).
+    pub fn label(&self) -> String {
+        format!("sidecar:{}({})", self.engine, self.display_url)
+    }
+
     /// Returns true if the sidecar process is still running.
     pub fn is_alive(&mut self) -> bool {
         match self.child.as_mut() {
@@ -148,25 +157,32 @@ pub async fn start_sidecar_tagged(
                     cfg.engine, iface, ip
                 );
             }
+            // The inbound listens on host loopback, reachable by every local process and user:
+            // without credentials anyone on this machine could borrow the sandbox egress.
+            let auth = SocksAuth::random();
+            let mut notes = Vec::new();
             let (sanitized, ext) = sanitize_engine_config_with_bind(
                 cfg.engine,
                 &raw,
                 port,
                 bind_phys.as_ref().map(|(i, ip)| (i.as_str(), *ip)),
+                &auth,
+                &mut notes,
             )?;
+            for note in notes {
+                eprintln!("[sandbox-claude] sidecar `{}`: {}", cfg.engine, note);
+            }
             let temp_path = run_dir.join(format!("sidecar-{}.{}", instance_tag, ext));
-            fs::write(&temp_path, sanitized).with_context(|| {
+            write_private_file(&temp_path, sanitized.as_bytes()).with_context(|| {
                 format!(
                     "failed to write sanitized sidecar config to {}",
                     temp_path.display()
                 )
             })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600));
-            }
-            let url = format!("socks5h://127.0.0.1:{}", port);
+            let url = format!(
+                "socks5h://{}:{}@127.0.0.1:{}",
+                auth.username, auth.password, port
+            );
             (
                 temp_path.clone(),
                 Some(temp_path),
@@ -289,6 +305,7 @@ pub async fn start_sidecar_tagged(
     Ok(SidecarHandle {
         engine: cfg.engine,
         binary_path,
+        display_url: redact_url_credentials(&upstream_url),
         upstream_url,
         log_path,
         temp_config_path,
@@ -331,6 +348,49 @@ fn build_engine_args(
     args
 }
 
+/// Credentials of the sanitized sidecar's SOCKS5 inbound, fresh for every start.
+#[derive(Debug, Clone)]
+pub struct SocksAuth {
+    pub username: String,
+    pub password: String,
+}
+
+impl SocksAuth {
+    pub fn random() -> Self {
+        Self {
+            username: format!("sc-{:08x}", rand::random::<u32>()),
+            password: format!("{:032x}", rand::random::<u128>()),
+        }
+    }
+}
+
+/// `url` without user info, for logs, labels and status output.
+pub fn redact_url_credentials(url: &str) -> String {
+    match Url::parse(url) {
+        Ok(mut parsed) => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.to_string()
+        }
+        Err(_) => "<invalid url>".to_string(),
+    }
+}
+
+/// Creates (or truncates) `path` with mode 0600 before any secret is written into it.
+fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(content)
+}
+
 /// Minimal-extraction sanitizer for all supported proxy cores (`sing-box`, `mihomo`/`clash`, `xray`).
 ///
 /// Instead of blindly forwarding bloated GUI-exported configs (from v2rayN, Clash Verge, Hiddify,
@@ -343,24 +403,46 @@ pub fn sanitize_engine_config(
     raw: &str,
     ephemeral_port: u16,
 ) -> Result<(String, &'static str)> {
-    sanitize_engine_config_with_bind(engine, raw, ephemeral_port, None)
+    let mut notes = Vec::new();
+    sanitize_engine_config_with_bind(
+        engine,
+        raw,
+        ephemeral_port,
+        None,
+        &SocksAuth::random(),
+        &mut notes,
+    )
 }
 
+/// Sanitizes `raw` for `engine`. Besides the isolation described on [`sanitize_engine_config`],
+/// the result never routes traffic directly: a direct final route is refused and direct members
+/// are dropped from the groups it can reach. `notes` collects what was changed or cannot be
+/// guaranteed, for the user.
 pub fn sanitize_engine_config_with_bind(
     engine: SidecarEngine,
     raw: &str,
     ephemeral_port: u16,
     physical_bind: Option<(&str, std::net::Ipv4Addr)>,
+    auth: &SocksAuth,
+    notes: &mut Vec<String>,
 ) -> Result<(String, &'static str)> {
     match engine {
-        SidecarEngine::SingBox => {
-            sanitize_sing_box_minimal(raw, ephemeral_port, physical_bind.map(|(_, ip)| ip))
-        }
-        SidecarEngine::Mihomo | SidecarEngine::Clash => {
-            sanitize_mihomo_minimal(raw, ephemeral_port, physical_bind.map(|(iface, _)| iface))
-        }
+        SidecarEngine::SingBox => sanitize_sing_box_minimal(
+            raw,
+            ephemeral_port,
+            physical_bind.map(|(_, ip)| ip),
+            auth,
+            notes,
+        ),
+        SidecarEngine::Mihomo | SidecarEngine::Clash => sanitize_mihomo_minimal(
+            raw,
+            ephemeral_port,
+            physical_bind.map(|(iface, _)| iface),
+            auth,
+            notes,
+        ),
         SidecarEngine::Xray => {
-            sanitize_xray_minimal(raw, ephemeral_port, physical_bind.map(|(_, ip)| ip))
+            sanitize_xray_minimal(raw, ephemeral_port, physical_bind.map(|(_, ip)| ip), auth)
         }
     }
 }
@@ -369,6 +451,8 @@ fn sanitize_sing_box_minimal(
     raw: &str,
     ephemeral_port: u16,
     bind_ipv4: Option<std::net::Ipv4Addr>,
+    auth: &SocksAuth,
+    notes: &mut Vec<String>,
 ) -> Result<(String, &'static str)> {
     let cleaned = strip_jsonc_comments(raw);
     let val: serde_json::Value =
@@ -477,6 +561,7 @@ fn sanitize_sing_box_minimal(
         })
         .or_else(|| valid_tags.first().map(|(tag, _)| tag.clone()))
         .context("sing-box config outbounds/endpoints are missing `tag`")?;
+    sing_box_forbid_direct(&mut outbounds, &endpoints, &final_tag, notes)?;
 
     // If bypassing host TUN, bind root dialer outbounds (those without `detour`) to the physical NIC IPv4
     if let Some(ip) = bind_ipv4 {
@@ -511,7 +596,8 @@ fn sanitize_sing_box_minimal(
                 "type": "socks",
                 "tag": "sandbox-claude-in",
                 "listen": "127.0.0.1",
-                "listen_port": ephemeral_port
+                "listen_port": ephemeral_port,
+                "users": [{ "username": auth.username, "password": auth.password }]
             }
         ]),
     );
@@ -537,6 +623,8 @@ fn sanitize_mihomo_minimal(
     raw: &str,
     ephemeral_port: u16,
     bind_iface: Option<&str>,
+    auth: &SocksAuth,
+    notes: &mut Vec<String>,
 ) -> Result<(String, &'static str)> {
     let val: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(raw).context("failed to parse mihomo/clash YAML config")?;
@@ -547,7 +635,7 @@ fn sanitize_mihomo_minimal(
     let k = |s: &str| serde_yaml_ng::Value::String(s.to_string());
 
     let proxies = src.get(&k("proxies")).cloned();
-    let proxy_groups = src.get(&k("proxy-groups")).cloned();
+    let mut proxy_groups = src.get(&k("proxy-groups")).cloned();
     let proxy_providers = src.get(&k("proxy-providers")).cloned();
 
     let has_proxies = proxies
@@ -635,6 +723,7 @@ fn sanitize_mihomo_minimal(
         .or(mh_chain_landing)
         .or(first_proxy)
         .context("could not determine a proxy or proxy-group name from mihomo/clash config")?;
+    mihomo_forbid_direct(&mut proxy_groups, proxies.as_ref(), &match_target, notes)?;
 
     let mut minimal = serde_yaml_ng::Mapping::new();
     minimal.insert(k("mode"), k("rule"));
@@ -654,6 +743,15 @@ fn sanitize_mihomo_minimal(
         k("socks-port"),
         serde_yaml_ng::Value::Number((ephemeral_port as u64).into()),
     );
+    minimal.insert(
+        k("authentication"),
+        serde_yaml_ng::Value::Sequence(vec![k(&format!(
+            "{}:{}",
+            auth.username, auth.password
+        ))]),
+    );
+    // mihomo can exempt source prefixes from authentication; make sure loopback is not one.
+    minimal.insert(k("skip-auth-prefixes"), serde_yaml_ng::Value::Sequence(vec![]));
 
     let mut tun_map = serde_yaml_ng::Mapping::new();
     tun_map.insert(k("enable"), serde_yaml_ng::Value::Bool(false));
@@ -682,6 +780,7 @@ fn sanitize_xray_minimal(
     raw: &str,
     ephemeral_port: u16,
     bind_ipv4: Option<std::net::Ipv4Addr>,
+    auth: &SocksAuth,
 ) -> Result<(String, &'static str)> {
     let cleaned = strip_jsonc_comments(raw);
     let val: serde_json::Value =
@@ -764,23 +863,23 @@ fn sanitize_xray_minimal(
     // 1. Terminal/landing node of a chained proxy (has `dialerProxy`/`proxySettings.tag` AND is not itself a hop)
     //    -> works regardless of whether `[relay, landing]` or `[landing, relay]` or 3-hop `[hop1, hop2, landing]`!
     // 2. Otherwise first non-freedom/non-blackhole/non-dns outbound
-    // 3. Fallback to outbounds[0]
+    // 3. No proxy outbound at all: refuse. Routing to `freedom` would send traffic directly, and
+    //    `loopback` re-enters routing where no rule matches, ending at xray's default outbound.
+    let is_proxy = |ob: &serde_json::Value| {
+        let proto = ob.get("protocol").and_then(|p| p.as_str()).unwrap_or("");
+        !matches!(proto, "freedom" | "blackhole" | "dns" | "loopback" | "")
+    };
     let proxy_idx = outbounds
         .iter()
         .position(|ob| {
             let tag = ob.get("tag").and_then(|t| t.as_str()).unwrap_or("");
-            let proto = ob.get("protocol").and_then(|p| p.as_str()).unwrap_or("");
-            !matches!(proto, "freedom" | "blackhole" | "dns" | "")
-                && xray_hop_of(ob).is_some()
-                && !referenced_hops.contains(tag)
+            is_proxy(ob) && xray_hop_of(ob).is_some() && !referenced_hops.contains(tag)
         })
-        .or_else(|| {
-            outbounds.iter().position(|ob| {
-                let proto = ob.get("protocol").and_then(|p| p.as_str()).unwrap_or("");
-                !matches!(proto, "freedom" | "blackhole" | "dns" | "")
-            })
-        })
-        .unwrap_or(0);
+        .or_else(|| outbounds.iter().position(is_proxy))
+        .context(
+            "xray config has no proxy outbound (only freedom / blackhole / dns / loopback); \
+             refusing to start a sidecar that would send sandbox traffic directly",
+        )?;
 
     let proxy_tag = outbounds[proxy_idx]
         .get("tag")
@@ -797,7 +896,8 @@ fn sanitize_xray_minimal(
                 "port": ephemeral_port,
                 "protocol": "socks",
                 "settings": {
-                    "auth": "noauth",
+                    "auth": "password",
+                    "accounts": [{ "user": auth.username, "pass": auth.password }],
                     "udp": false
                 }
             }
@@ -817,6 +917,197 @@ fn sanitize_xray_minimal(
 
     let out = serde_json::to_string_pretty(&minimal)?;
     Ok((out, "json"))
+}
+
+/// sing-box: nothing reachable from `final_tag` may egress without the proxy. Direct members are
+/// dropped from the selector / urltest groups on the way (a selector falls back to its first
+/// member once the cached choice is gone, a urltest prefers whatever answers fastest — usually
+/// direct); a direct final outbound or a group left with nothing else is refused.
+fn sing_box_forbid_direct(
+    outbounds: &mut [serde_json::Value],
+    endpoints: &[serde_json::Value],
+    final_tag: &str,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    let types: std::collections::HashMap<String, String> = outbounds
+        .iter()
+        .chain(endpoints.iter())
+        .filter_map(|o| {
+            let tag = o.get("tag")?.as_str()?.to_string();
+            let typ = o.get("type").and_then(|t| t.as_str()).unwrap_or("").to_string();
+            Some((tag, typ))
+        })
+        .collect();
+    let is_direct = |tag: &str| types.get(tag).is_some_and(|t| t == "direct");
+    if is_direct(final_tag) {
+        bail!(
+            "sing-box config routes everything to the direct outbound `{}`; refusing to start a \
+             sidecar that would send sandbox traffic directly",
+            final_tag
+        );
+    }
+
+    let mut queue = vec![final_tag.to_string()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(tag) = queue.pop() {
+        if !seen.insert(tag.clone()) {
+            continue;
+        }
+        let Some(group) = outbounds.iter_mut().find(|o| {
+            o.get("tag").and_then(|t| t.as_str()) == Some(tag.as_str())
+                && matches!(
+                    o.get("type").and_then(|t| t.as_str()),
+                    Some("selector" | "urltest")
+                )
+        }) else {
+            continue;
+        };
+        let members: Vec<String> = group
+            .get("outbounds")
+            .and_then(|m| m.as_array())
+            .map(|m| m.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let (direct, kept): (Vec<String>, Vec<String>) =
+            members.into_iter().partition(|m| is_direct(m));
+        if !direct.is_empty() {
+            let obj = group.as_object_mut().expect("group outbound is an object");
+            obj.insert("outbounds".to_string(), serde_json::json!(kept));
+            if obj
+                .get("default")
+                .and_then(|d| d.as_str())
+                .is_some_and(|d| direct.iter().any(|m| m == d))
+            {
+                obj.remove("default");
+            }
+            notes.push(format!(
+                "dropped direct outbound(s) {} from group `{}` so sandbox traffic never leaves without the proxy",
+                direct.join(", "),
+                tag
+            ));
+        }
+        if kept.is_empty() {
+            bail!(
+                "sing-box group `{}` contains nothing but direct outbounds; refusing to start a \
+                 sidecar that would send sandbox traffic directly",
+                tag
+            );
+        }
+        queue.extend(kept);
+    }
+    Ok(())
+}
+
+/// mihomo / clash: the same guarantee as [`sing_box_forbid_direct`] for `DIRECT` and proxies of
+/// `type: direct`. Group members that come from proxy providers, `include-all*` or filters are
+/// only known at runtime, and mihomo routes a group that ends up empty to `COMPATIBLE`, which is
+/// DIRECT — that cannot be ruled out here, so it is reported in `notes`.
+fn mihomo_forbid_direct(
+    proxy_groups: &mut Option<serde_yaml_ng::Value>,
+    proxies: Option<&serde_yaml_ng::Value>,
+    target: &str,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    let direct_proxies: std::collections::HashSet<String> = proxies
+        .and_then(|v| v.as_sequence())
+        .map(|seq| {
+            seq.iter()
+                .filter(|p| {
+                    p.get("type")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| t.eq_ignore_ascii_case("direct"))
+                })
+                .filter_map(|p| p.get("name").and_then(|n| n.as_str()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    let is_direct = |name: &str| {
+        name.eq_ignore_ascii_case("DIRECT")
+            || name.eq_ignore_ascii_case("COMPATIBLE")
+            || direct_proxies.contains(name)
+    };
+    if is_direct(target) {
+        bail!(
+            "mihomo/clash config routes everything to `{}`, which connects directly; refusing to \
+             start a sidecar that would send sandbox traffic directly",
+            target
+        );
+    }
+
+    let Some(groups) = proxy_groups.as_mut().and_then(|v| v.as_sequence_mut()) else {
+        return Ok(());
+    };
+    let mut queue = vec![target.to_string()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(name) = queue.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        let Some(group) = groups
+            .iter_mut()
+            .find(|g| g.get("name").and_then(|n| n.as_str()) == Some(name.as_str()))
+        else {
+            continue;
+        };
+        let flag = |key: &str| group.get(key).and_then(|v| v.as_bool()).unwrap_or(false);
+        let includes_all = flag("include-all") || flag("include-all-proxies");
+        let dynamic = includes_all
+            || flag("include-all-providers")
+            || group
+                .get("use")
+                .and_then(|u| u.as_sequence())
+                .is_some_and(|u| !u.is_empty())
+            || ["filter", "exclude-filter", "exclude-type"]
+                .iter()
+                .any(|key| group.get(*key).is_some());
+        if includes_all && !direct_proxies.is_empty() {
+            let mut names: Vec<&String> = direct_proxies.iter().collect();
+            names.sort();
+            bail!(
+                "mihomo/clash group `{}` includes every proxy, among them direct proxies ({}); \
+                 remove those from the sidecar config",
+                name,
+                names.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")
+            );
+        }
+        let members: Vec<String> = group
+            .get("proxies")
+            .and_then(|m| m.as_sequence())
+            .map(|m| m.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let (direct, kept): (Vec<String>, Vec<String>) =
+            members.into_iter().partition(|m| is_direct(m));
+        if !direct.is_empty() {
+            if let Some(map) = group.as_mapping_mut() {
+                map.insert(
+                    serde_yaml_ng::Value::String("proxies".into()),
+                    serde_yaml_ng::Value::Sequence(
+                        kept.iter().map(|m| serde_yaml_ng::Value::String(m.clone())).collect(),
+                    ),
+                );
+            }
+            notes.push(format!(
+                "dropped {} from group `{}` so sandbox traffic never leaves without the proxy",
+                direct.join(", "),
+                name
+            ));
+        }
+        if dynamic {
+            notes.push(format!(
+                "group `{}` takes members from proxy providers / include-all / filters; if it \
+                 ends up empty at runtime (provider failed to load, filter matches nothing), \
+                 mihomo sends its traffic DIRECT (COMPATIBLE) — keep at least one fixed proxy in it",
+                name
+            ));
+        } else if kept.is_empty() {
+            bail!(
+                "mihomo/clash group `{}` contains nothing but direct members; refusing to start \
+                 a sidecar that would send sandbox traffic directly",
+                name
+            );
+        }
+        queue.extend(kept);
+    }
+    Ok(())
 }
 
 /// Detects the host's primary physical outbound interface and IPv4 address from the `main`
@@ -1310,7 +1601,9 @@ rules:
             { "protocol": "dokodemo-door", "port": 12345 }
           ],
           "outbounds": [
-            { "protocol": "freedom", "tag": "direct" }
+            { "protocol": "freedom", "tag": "direct" },
+            { "protocol": "vless", "tag": "hk",
+              "settings": { "vnext": [{ "address": "192.0.2.1", "port": 443, "users": [{ "id": "00000000-0000-0000-0000-000000000000" }] }] } }
           ],
           "api": { "tag": "api" }
         }
@@ -1323,6 +1616,100 @@ rules:
         assert_eq!(parsed["inbounds"][0]["port"], 45678);
         assert!(parsed.get("api").is_none());
         assert_eq!(parsed["outbounds"][0]["protocol"], "freedom");
+        assert_eq!(parsed["routing"]["rules"][0]["outboundTag"], "hk");
+    }
+
+    /// Whatever the original config routes, the sanitized one never leaves without a proxy.
+    #[test]
+    fn sanitized_configs_never_route_directly() {
+        let only_freedom = r#"{ "outbounds": [
+            { "protocol": "freedom", "tag": "direct" },
+            { "protocol": "blackhole", "tag": "block" } ] }"#;
+        let err = sanitize_engine_config(SidecarEngine::Xray, only_freedom, 1).unwrap_err();
+        assert!(err.to_string().contains("no proxy outbound"), "{err}");
+
+        // sing-box: `final` points at a selector whose first member is direct, plus a urltest
+        // that would pick direct whenever it answers fastest.
+        let sb = r#"{
+          "outbounds": [
+            { "type": "selector", "tag": "select", "outbounds": ["direct", "auto", "hk"], "default": "direct" },
+            { "type": "urltest", "tag": "auto", "outbounds": ["hk", "direct"] },
+            { "type": "socks", "tag": "hk", "server": "192.0.2.1", "server_port": 1080 },
+            { "type": "direct", "tag": "direct" }
+          ],
+          "route": { "final": "select" }
+        }"#;
+        let mut notes = Vec::new();
+        let (out, _) = sanitize_engine_config_with_bind(
+            SidecarEngine::SingBox, sb, 1, None, &SocksAuth::random(), &mut notes,
+        )
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["route"]["final"], "select");
+        assert_eq!(v["outbounds"][0]["outbounds"], serde_json::json!(["auto", "hk"]));
+        assert!(v["outbounds"][0].get("default").is_none());
+        assert_eq!(v["outbounds"][1]["outbounds"], serde_json::json!(["hk"]));
+        assert_eq!(notes.len(), 2, "{notes:?}");
+
+        let sb_direct_only = r#"{
+          "outbounds": [
+            { "type": "selector", "tag": "select", "outbounds": ["direct"] },
+            { "type": "direct", "tag": "direct" }
+          ],
+          "route": { "final": "select" }
+        }"#;
+        assert!(sanitize_engine_config(SidecarEngine::SingBox, sb_direct_only, 1).is_err());
+        let sb_only_direct_outbound = r#"{ "outbounds": [ { "type": "direct", "tag": "direct" } ] }"#;
+        assert!(sanitize_engine_config(SidecarEngine::SingBox, sb_only_direct_outbound, 1).is_err());
+
+        // mihomo: DIRECT and `type: direct` proxies are dropped from the groups MATCH reaches;
+        // provider-based groups are flagged because mihomo turns an empty group into DIRECT.
+        let mh = r#"
+proxies:
+  - { name: hk, type: socks5, server: 192.0.2.1, port: 1080 }
+  - { name: my-direct, type: direct }
+proxy-providers:
+  sub: { type: http, url: "http://192.0.2.1/sub", path: ./sub.yaml }
+proxy-groups:
+  - { name: main, type: select, proxies: [DIRECT, auto, my-direct, hk] }
+  - { name: auto, type: url-test, proxies: [DIRECT], use: [sub], url: "http://www.gstatic.com/generate_204" }
+  - { name: unused, type: select, proxies: [DIRECT] }
+rules:
+  - MATCH,main
+"#;
+        let mut notes = Vec::new();
+        let (out, _) = sanitize_engine_config_with_bind(
+            SidecarEngine::Mihomo, mh, 1, None, &SocksAuth::random(), &mut notes,
+        )
+        .unwrap();
+        let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&out).unwrap();
+        let members = |i: usize| -> Vec<String> {
+            v["proxy-groups"][i]["proxies"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .map(|m| m.as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(members(0), ["auto", "hk"]);
+        assert!(members(1).is_empty());
+        assert_eq!(members(2), ["DIRECT"], "groups MATCH cannot reach are left alone");
+        assert!(notes.iter().any(|n| n.contains("COMPATIBLE") && n.contains("`auto`")), "{notes:?}");
+
+        let mh_direct_target = "proxies:
+  - { name: hk, type: socks5, server: 192.0.2.1, port: 1080 }
+proxy-groups:
+  - { name: main, type: select, proxies: [DIRECT] }
+rules:
+  - MATCH,main
+";
+        assert!(sanitize_engine_config(SidecarEngine::Mihomo, mh_direct_target, 1).is_err());
+        let mh_direct_proxy = "proxies:
+  - { name: d, type: direct }
+rules:
+  - MATCH,d
+";
+        assert!(sanitize_engine_config(SidecarEngine::Mihomo, mh_direct_proxy, 1).is_err());
     }
 
     #[test]
@@ -1437,6 +1824,8 @@ rules:
             chained,
             42224,
             Some(("wld0", phys_ip)),
+            &SocksAuth::random(),
+            &mut Vec::new(),
         )
         .unwrap();
         let parsed3: serde_json::Value = serde_json::from_str(&out3).unwrap();
@@ -1445,5 +1834,137 @@ rules:
         assert_eq!(obs[0]["sendThrough"], "192.168.3.12");
         assert_eq!(obs[2]["tag"], "landing");
         assert!(obs[2].get("sendThrough").is_none());
+    }
+    #[test]
+    fn sanitized_inbounds_require_the_per_start_credentials() {
+        let auth = SocksAuth {
+            username: "sc-0badc0de".into(),
+            password: "f".repeat(32),
+        };
+
+        let sb = r#"{"outbounds":[{"type":"socks","tag":"up","server":"192.0.2.1","server_port":1080}]}"#;
+        let (out, _) =
+            sanitize_engine_config_with_bind(SidecarEngine::SingBox, sb, 1, None, &auth, &mut Vec::new()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["inbounds"][0]["users"],
+            serde_json::json!([{ "username": auth.username, "password": auth.password }])
+        );
+
+        let mh = "proxies:\n  - {name: up, type: socks5, server: 192.0.2.1, port: 1080}\nrules:\n  - MATCH,up\n";
+        let (out, _) =
+            sanitize_engine_config_with_bind(SidecarEngine::Mihomo, mh, 1, None, &auth, &mut Vec::new()).unwrap();
+        let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&out).unwrap();
+        let expected = format!("{}:{}", auth.username, auth.password);
+        assert_eq!(v["authentication"][0].as_str(), Some(expected.as_str()));
+        assert_eq!(v["skip-auth-prefixes"].as_sequence().map(|s| s.len()), Some(0));
+
+        let xr = r#"{"outbounds":[{"tag":"up","protocol":"socks","settings":{"servers":[{"address":"192.0.2.1","port":1080}]}}]}"#;
+        let (out, _) =
+            sanitize_engine_config_with_bind(SidecarEngine::Xray, xr, 1, None, &auth, &mut Vec::new()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["inbounds"][0]["settings"]["auth"], "password");
+        assert_eq!(
+            v["inbounds"][0]["settings"]["accounts"],
+            serde_json::json!([{ "user": auth.username, "pass": auth.password }])
+        );
+
+        let (a, b) = (SocksAuth::random(), SocksAuth::random());
+        assert_ne!(a.password, b.password);
+        assert!(
+            a.username
+                .chars()
+                .chain(a.password.chars())
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        );
+        let url = format!("socks5h://{}:{}@127.0.0.1:1080", a.username, a.password);
+        assert_eq!(redact_url_credentials(&url), "socks5h://127.0.0.1:1080");
+    }
+    /// Starts the real engines found in PATH and checks their inbound refuses clients without the
+    /// per-start credentials. Run with `cargo test live_sidecar -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_sidecar_inbound_rejects_clients_without_credentials() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn greet(addr: &str, methods: &[u8]) -> [u8; 2] {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let mut hello = vec![0x05, methods.len() as u8];
+            hello.extend_from_slice(methods);
+            s.write_all(&hello).await.unwrap();
+            let mut resp = [0u8; 2];
+            s.read_exact(&mut resp).await.unwrap();
+            resp
+        }
+
+        async fn login(addr: &str, user: &str, pass: &str) -> Option<u8> {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(&[0x05, 0x01, 0x02]).await.unwrap();
+            let mut resp = [0u8; 2];
+            s.read_exact(&mut resp).await.ok()?;
+            if resp != [0x05, 0x02] {
+                return None;
+            }
+            let mut req = vec![0x01, user.len() as u8];
+            req.extend_from_slice(user.as_bytes());
+            req.push(pass.len() as u8);
+            req.extend_from_slice(pass.as_bytes());
+            s.write_all(&req).await.unwrap();
+            let mut status = [0u8; 2];
+            s.read_exact(&mut status).await.ok()?;
+            Some(status[1])
+        }
+
+        let dir = std::env::temp_dir().join(format!("sc-live-sidecar-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let configs = [
+            (
+                SidecarEngine::Xray,
+                r#"{"outbounds":[{"tag":"up","protocol":"socks","settings":{"servers":[{"address":"192.0.2.1","port":1080}]}}]}"#,
+            ),
+            (
+                SidecarEngine::SingBox,
+                r#"{"outbounds":[{"type":"socks","tag":"up","server":"192.0.2.1","server_port":1080}]}"#,
+            ),
+            (
+                SidecarEngine::Mihomo,
+                "proxies:\n  - {name: up, type: socks5, server: 192.0.2.1, port: 1080}\nrules:\n  - MATCH,up\n",
+            ),
+        ];
+        let mut tested = 0;
+        for (engine, raw) in configs {
+            let cfg_path = dir.join(format!("{engine}.conf"));
+            fs::write(&cfg_path, raw).unwrap();
+            let cfg = SidecarConfig {
+                enabled: true,
+                engine,
+                config: cfg_path.to_string_lossy().into_owned(),
+                bypass_host_tun: false,
+                ..Default::default()
+            };
+            if resolve_sidecar_binary(&cfg).is_err() {
+                eprintln!("{engine}: not installed, skipped");
+                continue;
+            }
+            let handle = start_sidecar_tagged(&cfg, &dir, &dir, &format!("live-{engine}"))
+                .await
+                .unwrap();
+            let url = Url::parse(&handle.upstream_url).unwrap();
+            let addr = format!("127.0.0.1:{}", url.port().unwrap());
+            let (user, pass) = (url.username().to_string(), url.password().unwrap().to_string());
+
+            let no_auth = greet(&addr, &[0x00]).await;
+            let wrong = login(&addr, &user, "wrong-password").await;
+            let right = login(&addr, &user, &pass).await;
+            eprintln!("{engine}: no-auth greeting -> {no_auth:02x?}, wrong password -> {wrong:?}, right -> {right:?}, label {}", handle.label());
+            assert_eq!(no_auth, [0x05, 0xff], "{engine} accepted a client without credentials");
+            assert_ne!(wrong, Some(0x00), "{engine} accepted a wrong password");
+            assert_eq!(right, Some(0x00), "{engine} rejected the real credentials");
+            assert!(!handle.label().contains(&pass));
+            handle.shutdown().await;
+            tested += 1;
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert!(tested > 0, "no sidecar engine installed");
     }
 }

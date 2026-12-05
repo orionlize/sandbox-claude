@@ -1,6 +1,6 @@
 use crate::config::NetworkMode;
 use crate::killswitch::KillSwitch;
-use crate::upstream::{SharedDialer, split_host_port};
+use crate::upstream::{DialFailure, SharedDialer, split_host_port};
 use anyhow::{Context, Result};
 use chrono::Local;
 use std::fs::OpenOptions;
@@ -48,10 +48,21 @@ impl SharedPolicy {
 
 impl ProxyPolicy {
     pub fn is_host_allowed(&self, host: &str) -> Result<(), String> {
-        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-        if h.is_empty() {
+        if host.is_empty() {
             return Err("empty target host".into());
         }
+        // A bracketed IPv6 literal (from an absolute URL) is still an IP literal.
+        let bare = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            Some(inner) if inner.parse::<Ipv6Addr>().is_ok() => inner,
+            _ => host,
+        };
+        if !is_valid_hostname(bare) {
+            return Err(format!(
+                "invalid target host name: {}",
+                sanitize_log_text(host)
+            ));
+        }
+        let h = bare.trim_end_matches('.').to_ascii_lowercase();
         if h.parse::<IpAddr>().is_ok() && !self.allow_ip_literals {
             return Err(format!("direct IP literal blocked: {}", h));
         }
@@ -77,9 +88,64 @@ impl ProxyPolicy {
             .open(&path)
         {
             let ts = Local::now().format("%Y-%m-%d %H:%M:%S");
-            let _ = writeln!(f, "{} [{}] {} {} ({})", ts, action, method, target, detail);
+            let _ = writeln!(
+                f,
+                "{} [{}] {} {} ({})",
+                ts,
+                action,
+                sanitize_log_text(method),
+                sanitize_log_text(target),
+                sanitize_log_text(detail)
+            );
         }
     }
+}
+
+/// Syntax check for a target host: an IP literal, or a DNS name of letter / digit / `-` / `_`
+/// labels (1–63 bytes each, 253 in total, optional trailing dot). Names arrive from sandboxed
+/// code (SOCKS5 domains, CONNECT targets, DNS questions), so anything else — control characters,
+/// spaces, `%`, `/`, non-ASCII — is refused before it reaches the allowlist, the upstream or a log.
+pub fn is_valid_hostname(host: &str) -> bool {
+    if host.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    let name = host.strip_suffix('.').unwrap_or(host);
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+/// Makes text that may come from sandboxed code safe for a log line that is later printed to a
+/// terminal: control characters (ESC, CR, LF, the C1 range, …), Unicode line separators and
+/// bidirectional overrides become `\u{..}` escapes, so nothing can forge log lines or emit
+/// terminal escape sequences when the log is viewed.
+pub fn sanitize_log_text(text: &str) -> std::borrow::Cow<'_, str> {
+    fn needs_escape(c: char) -> bool {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{2028}' | '\u{2029}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    }
+    if !text.chars().any(needs_escape) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    for c in text.chars() {
+        if needs_escape(c) {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 pub fn domain_matches(host: &str, pattern: &str) -> bool {
@@ -340,7 +406,7 @@ where
             .await;
             return Ok(());
         }
-        res = dialer.connect(&host, port) => match res {
+        res = dialer.connect_classified(&host, port) => match res {
             Ok(s) => {
                 if killswitch.is_tripped() {
                     drop(s);
@@ -360,13 +426,12 @@ where
             }
             Err(e) => {
                 let err_str = e.to_string();
-                if err_str.contains("blocked private") {
+                if e.failure == DialFailure::Blocked {
                     killswitch.record_blocked();
                     policy.log_decision("BLOCKED", "CONNECT", target, &err_str);
                     let _ = send_error(&mut client, "403 Forbidden", &err_str, None).await;
                 } else {
-                    killswitch.record_upstream_failure(&err_str);
-                    policy.log_decision("UPSTREAM_ERR", "CONNECT", target, &err_str);
+                    record_dial_failure(&killswitch, &policy, e.failure, "CONNECT", target, &err_str);
                     let _ = send_error(&mut client, "502 Bad Gateway", &err_str, None).await;
                 }
                 return Ok(());
@@ -461,7 +526,7 @@ where
             .await;
             return Ok(());
         }
-        res = dialer.connect(host, port) => match res {
+        res = dialer.connect_classified(host, port) => match res {
             Ok(s) => {
                 if killswitch.is_tripped() {
                     drop(s);
@@ -481,13 +546,12 @@ where
             }
             Err(e) => {
                 let err_str = e.to_string();
-                if err_str.contains("blocked private") {
+                if e.failure == DialFailure::Blocked {
                     killswitch.record_blocked();
                     policy.log_decision("BLOCKED", method, target, &err_str);
                     let _ = send_error(&mut client, "403 Forbidden", &err_str, None).await;
                 } else {
-                    killswitch.record_upstream_failure(&err_str);
-                    policy.log_decision("UPSTREAM_ERR", method, target, &err_str);
+                    record_dial_failure(&killswitch, &policy, e.failure, method, target, &err_str);
                     let _ = send_error(&mut client, "502 Bad Gateway", &err_str, None).await;
                 }
                 return Ok(());
@@ -523,6 +587,26 @@ where
     }
 
     Ok(())
+}
+
+/// Logs a failed dial and counts it toward the kill-switch only when the upstream itself broke.
+/// A target that refuses, times out or does not resolve is chosen by sandboxed code: counting it
+/// would let any sandbox cut the shared egress for every session by dialing a closed port twice,
+/// and it says nothing about the egress path anyway (the watchdog's end-to-end probe does).
+fn record_dial_failure(
+    killswitch: &KillSwitch,
+    policy: &ProxyPolicy,
+    failure: DialFailure,
+    method: &str,
+    target: &str,
+    err: &str,
+) {
+    if failure == DialFailure::Upstream {
+        killswitch.record_upstream_failure(err);
+        policy.log_decision("UPSTREAM_ERR", method, target, err);
+    } else {
+        policy.log_decision("DIAL_ERR", method, target, err);
+    }
 }
 
 async fn send_socks5_reply<S: AsyncWrite + Unpin>(stream: &mut S, rep: u8) -> Result<()> {
@@ -661,7 +745,7 @@ where
             let _ = send_socks5_reply(reader.get_mut(), 0x03).await;
             return Ok(());
         }
-        res = dialer.connect(&host, port) => match res {
+        res = dialer.connect_classified(&host, port) => match res {
             Ok(s) => {
                 if killswitch.is_tripped() {
                     drop(s);
@@ -675,13 +759,12 @@ where
             }
             Err(e) => {
                 let err_str = e.to_string();
-                if err_str.contains("blocked private") {
+                if e.failure == DialFailure::Blocked {
                     killswitch.record_blocked();
                     policy.log_decision("BLOCKED", "SOCKS5", &target, &err_str);
                     let _ = send_socks5_reply(reader.get_mut(), 0x02).await;
                 } else {
-                    killswitch.record_upstream_failure(&err_str);
-                    policy.log_decision("UPSTREAM_ERR", "SOCKS5", &target, &err_str);
+                    record_dial_failure(&killswitch, &policy, e.failure, "SOCKS5", &target, &err_str);
                     let _ = send_socks5_reply(reader.get_mut(), 0x04).await;
                 }
                 return Ok(());
@@ -764,6 +847,85 @@ mod tests {
         assert!(policy.is_host_allowed("evil.example.com").is_err());
         assert!(policy.is_host_allowed("1.1.1.1").is_err());
         assert!(policy.is_host_allowed("169.254.169.254").is_err());
+    }
+
+    #[test]
+    fn host_names_from_the_sandbox_are_validated() {
+        for ok in [
+            "claude.ai",
+            "API.Anthropic.com.",
+            "_dmarc.example.com",
+            "xn--bcher-kva.example",
+            "160.79.104.10",
+            "::1",
+        ] {
+            assert!(is_valid_hostname(ok), "{ok}");
+        }
+        let long_label = "a".repeat(64);
+        for bad in [
+            "",
+            ".",
+            "a..b",
+            "claude.ai\x1b[2J",
+            "claude.ai\n2026-01-01 00:00:00 [ALLOWED] CONNECT forged",
+            "claude.ai\0.evil",
+            "a b.com",
+            "claude.ai%00",
+            "bücher.de",
+            "x/y",
+            "[::1]",
+            long_label.as_str(),
+        ] {
+            assert!(!is_valid_hostname(bad), "{bad:?}");
+        }
+
+        let policy = ProxyPolicy {
+            mode: NetworkMode::Open,
+            allow_domains: vec![],
+            allow_ip_literals: false,
+            required_auth_token: None,
+            required_socks_password: None,
+            egress_log_path: PathBuf::from("/tmp/sandbox-claude-test-egress.log"),
+        };
+        assert!(policy.is_host_allowed("claude.ai").is_ok());
+        let err = policy
+            .is_host_allowed("claude.ai\x1b]52;c;cHduZWQ=\x07")
+            .unwrap_err();
+        assert!(!err.contains('\x1b'), "{err:?}");
+        assert!(
+            policy.is_host_allowed("[::1]").is_err(),
+            "a bracketed IPv6 literal is an IP literal too"
+        );
+    }
+
+    #[test]
+    fn egress_log_lines_never_carry_control_characters() {
+        assert_eq!(sanitize_log_text("claude.ai:443"), "claude.ai:443");
+        assert_eq!(
+            sanitize_log_text("a\x1b[2Jb\nc\u{202e}d"),
+            "a\\u{1b}[2Jb\\u{a}c\\u{202e}d"
+        );
+
+        let dir = std::env::temp_dir().join(format!("sc-egress-esc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let policy = ProxyPolicy {
+            mode: NetworkMode::Strict,
+            allow_domains: vec![],
+            allow_ip_literals: false,
+            required_auth_token: None,
+            required_socks_password: None,
+            egress_log_path: dir.join("egress.log"),
+        };
+        policy.log_decision(
+            "BLOCKED",
+            "GET\x1b[31m",
+            "evil\n2026-01-01 00:00:00 [ALLOWED] CONNECT forged:443",
+            "detail\r\x1b]0;title\x07",
+        );
+        let written = std::fs::read_to_string(dir.join("egress.log")).unwrap();
+        assert_eq!(written.lines().count(), 1, "{written:?}");
+        assert!(!written.trim_end_matches('\n').chars().any(|c| c.is_control()), "{written:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -959,5 +1121,82 @@ mod tests {
 
         proxy.shutdown();
         target_task.abort();
+    }
+    /// Sandboxed code picks the targets: dialing closed ports must not trip the shared
+    /// kill-switch, while an unreachable upstream proxy still does.
+    #[tokio::test]
+    async fn only_upstream_failures_count_toward_the_killswitch() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpStream;
+
+        // Upstream SOCKS5 proxy that refuses every target (REP=0x05 connection refused).
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = upstream.accept().await {
+                tokio::spawn(async move {
+                    let mut greet = [0u8; 3];
+                    s.read_exact(&mut greet).await?;
+                    s.write_all(&[0x05, 0x00]).await?;
+                    let mut req = [0u8; 10];
+                    s.read_exact(&mut req).await?;
+                    s.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+                    Ok::<(), std::io::Error>(())
+                });
+            }
+        });
+
+        let dialer = SharedDialer::new(Arc::new(
+            crate::upstream::UpstreamDialer::from_config(
+                &format!("socks5h://127.0.0.1:{upstream_port}"),
+                "",
+                false,
+            )
+            .unwrap(),
+        ));
+        let policy = SharedPolicy::new(Arc::new(ProxyPolicy {
+            mode: NetworkMode::Open,
+            allow_domains: vec![],
+            allow_ip_literals: true,
+            required_auth_token: None,
+            required_socks_password: None,
+            egress_log_path: std::env::temp_dir().join("sandbox-claude-test-egress-dial.log"),
+        }));
+        let ks = KillSwitch::new(
+            true,
+            2,
+            std::env::temp_dir().join("sandbox-claude-test-ks-dial.log"),
+        );
+        ks.arm_ok(None);
+        let proxy = start_tcp_proxy(dialer.clone(), policy.clone(), Arc::clone(&ks))
+            .await
+            .unwrap();
+        let proxy_port = proxy.tcp_port.unwrap();
+
+        async fn connect_through(proxy_port: u16) -> String {
+            let mut c = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            c.write_all(b"CONNECT 203.0.113.7:81 HTTP/1.1\r\nHost: 203.0.113.7:81\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            let _ = c.read_to_end(&mut resp).await;
+            String::from_utf8_lossy(&resp).into_owned()
+        }
+
+        for _ in 0..4 {
+            let resp = connect_through(proxy_port).await;
+            assert!(resp.starts_with("HTTP/1.1 502"), "got: {resp}");
+        }
+        assert!(!ks.is_tripped(), "refused targets must not trip the kill-switch");
+
+        // The upstream proxy itself goes away: that is an egress failure.
+        upstream_task.abort();
+        let _ = upstream_task.await;
+        for _ in 0..2 {
+            let _ = connect_through(proxy_port).await;
+        }
+        assert!(ks.is_tripped(), "an unreachable upstream must trip the kill-switch");
+
+        proxy.shutdown();
     }
 }

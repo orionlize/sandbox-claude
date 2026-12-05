@@ -363,7 +363,7 @@ impl EgressManager {
             &st.cfg.network.bind_interface,
             st.cfg.network.block_private_ips,
         )?;
-        dialer_val.raw_label = format!("sidecar:{}({})", new_handle.engine, new_handle.upstream_url);
+        dialer_val.raw_label = new_handle.label();
 
         self.shared_dialer.swap(Arc::new(dialer_val));
         st.reload_seq = next_seq;
@@ -374,7 +374,7 @@ impl EgressManager {
             st.cfg.network.sidecar.engine,
             st.sidecar
                 .as_ref()
-                .map(|h| h.upstream_url.as_str())
+                .map(|h| h.display_url.as_str())
                 .unwrap_or("")
         );
 
@@ -418,7 +418,7 @@ impl EgressManager {
             new_cfg.network.block_private_ips,
         )?;
         if let Some(h) = &new_sidecar {
-            dialer_val.raw_label = format!("sidecar:{}({})", h.engine, h.upstream_url);
+            dialer_val.raw_label = h.label();
         }
         let new_label = dialer_val.raw_label.clone();
 
@@ -507,7 +507,7 @@ pub async fn run_net_daemon_forever(
         .context("shared daemon failed to start isolated proxy sidecar")?;
         eprintln!(
             "[sandbox-claude-daemon] sidecar `{}` active -> {}",
-            handle.engine, handle.upstream_url
+            handle.engine, handle.display_url
         );
         Some(handle)
     } else {
@@ -525,7 +525,7 @@ pub async fn run_net_daemon_forever(
         cfg.network.block_private_ips,
     )?;
     if let Some(h) = &sidecar_handle {
-        dialer_val.raw_label = format!("sidecar:{}({})", h.engine, h.upstream_url);
+        dialer_val.raw_label = h.label();
     }
     let shared_dialer = SharedDialer::new(Arc::new(dialer_val));
 

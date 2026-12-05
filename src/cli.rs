@@ -93,9 +93,6 @@ pub enum Command {
         /// Set this account as the default account after logging in
         #[arg(long = "default")]
         set_default: bool,
-        /// Allow host localhost browser callback during login (otherwise uses native code-paste flow)
-        #[arg(long)]
-        browser_callback: bool,
     },
 
     /// Manage multiple isolated Claude accounts (list, login, switch default, remove)
@@ -103,6 +100,14 @@ pub enum Command {
     Account {
         #[command(subcommand)]
         action: Option<AccountAction>,
+    },
+
+    /// Manage sandbox scopes: shared account pools (`shared:<pool>`) and isolated per-workspace
+    /// sandboxes (`isolated:<id>`)
+    #[command(alias = "sandboxes", alias = "sb")]
+    Sandbox {
+        #[command(subcommand)]
+        action: Option<SandboxAction>,
     },
 
     /// Open an interactive shell inside the exact same sandbox environment
@@ -224,6 +229,41 @@ pub enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum SandboxAction {
+    /// List every sandbox scope with disk usage, virtual identity, workspace and live sessions
+    #[command(alias = "ls")]
+    List {
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show everything known about one sandbox scope
+    #[command(alias = "show")]
+    Info {
+        /// `shared:<pool>` / `isolated:<id>`, a bare pool/sandbox name, or a workspace path
+        scope: String,
+        /// Machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a sandbox scope (refuses while a session is using it unless --force)
+    #[command(alias = "remove", alias = "delete")]
+    Rm {
+        /// `shared:<pool>` / `isolated:<id>`, a bare pool/sandbox name, or a workspace path
+        scope: String,
+        /// Delete even when sessions are running / it is the default account pool
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove leftover `sc login` staging dirs and isolated sandboxes whose workspace is gone
+    Prune {
+        /// Only report what would be removed
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum NetAction {
     /// Show status of the shared egress daemon and any standalone sessions
     Status,
@@ -276,9 +316,6 @@ pub enum AccountAction {
         /// Set this account as the default account after logging in
         #[arg(long = "default")]
         set_default: bool,
-        /// Allow host localhost browser callback during login
-        #[arg(long)]
-        browser_callback: bool,
     },
     /// Rename an isolated Claude account (updates default account if renamed)
     #[command(alias = "mv")]
@@ -410,7 +447,6 @@ mod tests {
             Some(Command::Login {
                 account: Some(ref name),
                 set_default: true,
-                browser_callback: false,
             }) if name == "work"
         ));
 

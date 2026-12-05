@@ -60,6 +60,38 @@ fn resolve_launch_target(spec: &SandboxSpec, shell: &str) -> (PathBuf, Vec<Strin
 /// - Write protection for `<workspace>/.git/hooks`
 /// - Read (or read/write) access to every configured `[[filesystem.mounts]]` host path
 /// - Zero direct outbound network; ONLY allows connecting to host Gate proxy on `localhost:<port>`
+/// Mach services whose reachability lets sandboxed code start, script, or message processes that
+/// run outside the Seatbelt sandbox.
+const SEATBELT_DENIED_MACH_SERVICES: &[&str] = &[
+    "com.apple.coreservices.launchservicesd",
+    "com.apple.lsd.mapdb",
+    "com.apple.lsd.modifydb",
+    "com.apple.lsd.open",
+    "com.apple.coreservices.quarantine-resolver",
+    "com.apple.coreservices.appleevents",
+    "com.apple.ae.coreservices.appleevents",
+    "com.apple.pasteboard.1",
+    "com.apple.dock.server",
+    "com.apple.SystemEvents",
+    "com.apple.ScriptingAdditions",
+    "com.apple.xpc.smd",
+    "com.apple.xpc.loginitemregistrationd",
+    "com.apple.backgroundtaskmanagementagent",
+];
+
+/// Path of the controlling terminal attached to stdin (e.g. `/dev/ttys003`), if any.
+fn controlling_tty() -> Option<String> {
+    // SAFETY: `ttyname` returns a pointer to static storage or NULL; copied out immediately.
+    let ptr = unsafe { libc::ttyname(0) };
+    if ptr.is_null() {
+        return None;
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(ptr) }
+        .to_string_lossy()
+        .into_owned();
+    name.starts_with("/dev/").then_some(name)
+}
+
 pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String> {
     // Seatbelt has no mount namespace: a mount is exposed at its host path, and a differing guest
     // path is reached through a symlink created inside the writable sandbox home.
@@ -82,7 +114,10 @@ pub fn generate_seatbelt_profile_with_mounts(
     sb.push_str("(deny default)\n\n");
 
     // Basic process execution, IPC, and system metadata
-    sb.push_str("(allow process-exec* process-fork process-info* signal)\n");
+    sb.push_str("(allow process-exec* process-fork process-info*)\n");
+    // Signals only within this sandbox: an unrestricted `signal` lets sandboxed code kill or
+    // stop any host process of the same user.
+    sb.push_str("(allow signal (target same-sandbox))\n");
     sb.push_str("(allow sysctl-read mach-lookup)\n");
     sb.push_str("(allow ipc-posix-shm* ipc-posix-sem*)\n");
     sb.push_str("(allow file-ioctl)\n\n");
@@ -91,6 +126,19 @@ pub fn generate_seatbelt_profile_with_mounts(
     sb.push_str(";; Block host macOS Keychain daemon (forces Claude Code to use isolated .credentials.json)\n");
     sb.push_str("(deny mach-lookup (global-name \"com.apple.SecurityServer\"))\n");
     sb.push_str("(deny mach-lookup (global-name \"com.apple.securityd.xpc\"))\n\n");
+
+    // Block Mach services that start or drive processes OUTSIDE the sandbox: LaunchServices
+    // (`open -a Terminal`, `open x.command`), Apple Events (`osascript`), launchd job submission,
+    // and the shared pasteboard (clipboard read/write). With these reachable, the Seatbelt profile
+    // would be escapable in one command.
+    sb.push_str(";; Block Mach services that launch or script processes outside the sandbox\n");
+    for service in SEATBELT_DENIED_MACH_SERVICES {
+        sb.push_str(&format!(
+            "(deny mach-lookup (global-name \"{}\"))\n",
+            escape_sbpl(service)
+        ));
+    }
+    sb.push('\n');
 
     // Read-only system directories
     sb.push_str(";; Read-only OS & system toolchain roots\n");
@@ -112,7 +160,10 @@ pub fn generate_seatbelt_profile_with_mounts(
     sb.push_str("  (literal \"/dev/zero\")\n");
     sb.push_str("  (literal \"/dev/tty\")\n");
     sb.push_str("  (literal \"/dev/dtracehelper\")\n");
-    sb.push_str("  (regex #\"^/dev/ttys[0-9]+$\")\n");
+    // Only this session's own terminal, never the user's other terminal windows.
+    if let Some(tty) = controlling_tty() {
+        sb.push_str(&format!("  (literal \"{}\")\n", escape_sbpl(&tty)));
+    }
     sb.push_str(")\n\n");
 
     // 1. Deny entire host $HOME (hides ~/.ssh, ~/.aws, ~/Library/Keychains, host ~/.claude, Desktop)
@@ -151,13 +202,27 @@ pub fn generate_seatbelt_profile_with_mounts(
 
     // 4. Protect `.git/hooks` and configured denied workspace paths (later rules override earlier!)
     if spec.config.filesystem.protect_git_hooks {
-        let hooks = Path::new(&workspace).join(".git").join("hooks");
+        // Seatbelt matches paths, so the `.git` entry itself (rename / unlink / replacement by a
+        // gitlink file), its config and hooks, and the not-yet-existing redirect files that would
+        // point Git at sandbox-written config are all denied by name.
+        let git = Path::new(&workspace).join(".git");
+        sb.push_str(&format!(
+            "(deny file-write* (literal \"{}\"))\n",
+            escape_sbpl(&git.to_string_lossy())
+        ));
+        for name in ["config", "commondir", "config.worktree"] {
+            sb.push_str(&format!(
+                "(deny file-write* (literal \"{}\"))\n",
+                escape_sbpl(&git.join(name).to_string_lossy())
+            ));
+        }
         sb.push_str(&format!(
             "(deny file-write* (subpath \"{}\"))\n",
-            escape_sbpl(&hooks.to_string_lossy())
+            escape_sbpl(&git.join("hooks").to_string_lossy())
         ));
     }
     for rel in &spec.config.filesystem.deny_workspace_paths {
+        crate::sandbox::workspace_guard::resolve_deny_path(Path::new(&workspace), rel)?;
         let full = Path::new(&workspace).join(rel);
         sb.push_str(&format!(
             "(deny file-read* file-write* (subpath \"{}\"))\n",
@@ -224,11 +289,6 @@ pub fn generate_seatbelt_profile_with_mounts(
             "(allow network-outbound (remote ip \"localhost:{}\"))\n",
             port
         ));
-    }
-    if spec.allow_host_loopback_login {
-        sb.push_str(";; Temporary loopback listener for OAuth browser callback\n");
-        sb.push_str("(allow network-inbound (local ip \"localhost:*\"))\n");
-        sb.push_str("(allow network-bind (local ip \"localhost:*\"))\n");
     }
 
     Ok(sb)
@@ -455,9 +515,9 @@ mod tests {
             proxy_token: Some("tok123".into()),
             shared_tun_holder_pid: None,
             shared_resolv_conf: None,
-            allow_host_loopback_login: false,
             toolchains: vec![],
             device_profile: None,
+            workspace_guard: None,
         }
     }
 
@@ -469,6 +529,16 @@ mod tests {
         assert!(sb.contains("(deny file-read* file-write* (subpath \"/Users/alice\"))"));
         assert!(sb.contains("(subpath \"/Users/alice/projects/demo\")"));
         assert!(sb.contains("(deny file-write* (subpath \"/Users/alice/projects/demo/.git/hooks\"))"));
+        // `.git` itself and Git redirect/config files are denied by name (rename-proof).
+        for literal in [".git", ".git/config", ".git/commondir", ".git/config.worktree"] {
+            let rule = format!("(deny file-write* (literal \"/Users/alice/projects/demo/{literal}\"))");
+            assert!(sb.contains(&rule), "missing {rule}");
+        }
+        assert!(sb.contains("(allow signal (target same-sandbox))"));
+        assert!(!sb.contains("process-info* signal)"));
+        assert!(sb.contains("(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\"))"));
+        assert!(sb.contains("(deny mach-lookup (global-name \"com.apple.coreservices.appleevents\"))"));
+        assert!(!sb.contains("ttys[0-9]"));
         assert!(sb.contains("(deny network*)"));
         assert!(sb.contains("(allow network-outbound (remote ip \"localhost:43210\"))"));
         assert!(sb.contains("com.apple.SecurityServer"));

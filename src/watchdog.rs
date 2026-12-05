@@ -4,7 +4,7 @@ use crate::killswitch::KillSwitch;
 use crate::upstream::{SharedDialer, UpstreamDialer};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
 pub struct WatchdogHandle {
@@ -88,6 +88,8 @@ pub async fn start_watchdog(
         Some(tokio::spawn(async move {
             let active_interval = Duration::from_secs(cfg.probe_interval_sec.max(1));
             let tripped_interval = Duration::from_secs(cfg.probe_interval_sec.min(2).max(1));
+            let mut e2e_failures: u32 = 0;
+            let mut last_e2e_probe: Option<Instant> = None;
             loop {
                 let sleep_dur = if ks_clone.is_tripped() {
                     tripped_interval
@@ -106,6 +108,8 @@ pub async fn start_watchdog(
                 };
 
                 if ks_clone.is_tripped() {
+                    e2e_failures = 0;
+                    last_e2e_probe = None;
                     if eff_cfg.recovery == RecoveryMode::Auto {
                         let cooled = ks_clone
                             .seconds_since_last_event()
@@ -167,8 +171,10 @@ pub async fn start_watchdog(
 
                 let cur_dialer = dialer_clone.current();
 
-                // Active state: check upstream health / egress IP drift
-                if eff_cfg.pin_egress_ip {
+                // Active state: end-to-end health of the egress path / egress IP drift. Both
+                // probes need an answer from the far side; a successful dial alone proves nothing
+                // behind a sidecar that acknowledges CONNECT before reaching the remote end.
+                let outcome = if eff_cfg.pin_egress_ip {
                     match cur_dialer.fetch_egress_ip(&eff_cfg.egress_check_url).await {
                         Ok(current_ip) => {
                             ks_clone.set_last_egress_ip(current_ip.clone());
@@ -181,21 +187,43 @@ pub async fn start_watchdog(
                                     continue;
                                 }
                             }
-                            ks_clone.record_upstream_success();
+                            Some(Ok(()))
                         }
-                        Err(e) => {
-                            ks_clone.record_upstream_failure(&format!("egress IP probe: {}", e));
-                        }
+                        Err(e) => Some(Err(format!("egress IP probe: {:#}", e))),
                     }
                 } else if !matches!(cur_dialer.kind, crate::upstream::UpstreamKind::Direct)
                     && !eff_cfg.probe_target.trim().is_empty()
+                    && e2e_probe_due(&eff_cfg, last_e2e_probe, e2e_failures)
                 {
-                    match cur_dialer.probe_target(&eff_cfg.probe_target).await {
-                        Ok(()) => ks_clone.record_upstream_success(),
-                        Err(e) => {
-                            ks_clone.record_upstream_failure(&format!("upstream probe: {}", e));
+                    last_e2e_probe = Some(Instant::now());
+                    Some(
+                        cur_dialer
+                            .probe_target(&eff_cfg.probe_target)
+                            .await
+                            .map_err(|e| format!("end-to-end probe: {:#}", e)),
+                    )
+                } else {
+                    None
+                };
+
+                // Counted here rather than in the kill-switch's shared counter: every successful
+                // Gate dial resets that one, so far-side failures would never add up under load.
+                match outcome {
+                    Some(Ok(())) => {
+                        e2e_failures = 0;
+                        ks_clone.record_upstream_success();
+                    }
+                    Some(Err(detail)) => {
+                        e2e_failures = e2e_failures.saturating_add(1);
+                        if e2e_failures >= eff_cfg.max_consecutive_failures.max(1) {
+                            ks_clone.trip(&format!(
+                                "{} consecutive end-to-end probe failures: {}",
+                                e2e_failures, detail
+                            ));
+                            e2e_failures = 0;
                         }
                     }
+                    None => {}
                 }
             }
         }))
@@ -204,6 +232,20 @@ pub async fn start_watchdog(
     };
 
     WatchdogHandle { stop, probe_task }
+}
+
+/// Shortest spacing of the end-to-end TLS probe while the path is healthy. Each probe costs a
+/// TLS handshake with `probe_target` (a few KB), so it does not follow `probe_interval_sec` down
+/// to a few seconds; after a failure it does, to confirm or clear the failure quickly.
+const E2E_PROBE_MIN_INTERVAL: Duration = Duration::from_secs(30);
+
+fn e2e_probe_due(cfg: &KillSwitchConfig, last: Option<Instant>, failures: u32) -> bool {
+    let spacing = if failures > 0 {
+        Duration::from_secs(cfg.probe_interval_sec.max(1))
+    } else {
+        Duration::from_secs(cfg.probe_interval_sec).max(E2E_PROBE_MIN_INTERVAL)
+    };
+    last.is_none_or(|t| t.elapsed() + Duration::from_millis(250) >= spacing)
 }
 
 pub async fn verify_upstream_and_ip(
@@ -435,3 +477,29 @@ fn watch_host_network_loop(ks: Arc<KillSwitch>, stop: Arc<AtomicBool>) {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn watch_host_network_loop(_ks: Arc<KillSwitch>, _stop: Arc<AtomicBool>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn end_to_end_probe_is_spaced_out_while_healthy_and_retried_quickly_after_a_failure() {
+        let cfg = KillSwitchConfig {
+            probe_interval_sec: 5,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        assert!(e2e_probe_due(&cfg, None, 0));
+        let ten_ago = now.checked_sub(Duration::from_secs(10)).unwrap();
+        assert!(!e2e_probe_due(&cfg, Some(ten_ago), 0));
+        assert!(e2e_probe_due(&cfg, Some(ten_ago), 1));
+        let half_minute_ago = now.checked_sub(Duration::from_secs(30)).unwrap();
+        assert!(e2e_probe_due(&cfg, Some(half_minute_ago), 0));
+
+        let slow = KillSwitchConfig {
+            probe_interval_sec: 120,
+            ..Default::default()
+        };
+        assert!(!e2e_probe_due(&slow, Some(half_minute_ago), 0));
+    }
+}

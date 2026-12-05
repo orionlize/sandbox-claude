@@ -5,6 +5,8 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::guest_home_migration::{GuestHomeSync, sync_guest_home_references};
+
 pub const DEVICE_PROFILE_FILENAME: &str = "device-profile.json";
 pub const DEVICE_PROFILE_VERSION: u32 = 1;
 pub const VIRTUAL_UID: u32 = 1000;
@@ -362,6 +364,11 @@ pub fn profile_path_for_sandbox_home(sandbox_home: &Path) -> PathBuf {
         .join(DEVICE_PROFILE_FILENAME)
 }
 
+/// True when `name` is one of the virtual usernames [`DeviceProfile::generate`] can pick.
+pub fn is_known_virtual_username(name: &str) -> bool {
+    VIRTUAL_USERNAMES.contains(&name)
+}
+
 /// Loads an existing persisted `DeviceProfile`, or generates and persists a new one (0600).
 pub fn load_or_create_profile(sandbox_home: &Path) -> Result<DeviceProfile> {
     let path = profile_path_for_sandbox_home(sandbox_home);
@@ -383,12 +390,32 @@ pub fn load_or_create_profile(sandbox_home: &Path) -> Result<DeviceProfile> {
     Ok(profile)
 }
 
-/// Generates a fresh `DeviceProfile` and overwrites the stored profile for `<sandbox_home>`.
-pub fn regenerate_profile(sandbox_home: &Path) -> Result<DeviceProfile> {
+/// A rotated device profile together with what had to be rewritten inside the sandbox home.
+#[derive(Debug, Clone)]
+pub struct RotationOutcome {
+    pub profile: DeviceProfile,
+    /// Stale `/home/<previous user>` references re-pointed at the new virtual user's home.
+    pub guest_home_sync: GuestHomeSync,
+}
+
+/// Generates a fresh `DeviceProfile`, overwrites the stored profile for `<sandbox_home>` and
+/// migrates the sandbox home so everything the previous virtual user installed (e.g. the absolute
+/// `~/.local/bin/claude` symlink) stays reachable under the new guest `$HOME`.
+pub fn rotate_profile(sandbox_home: &Path) -> Result<RotationOutcome> {
     let path = profile_path_for_sandbox_home(sandbox_home);
+    // Read the previous profile first: it is the authoritative "old guest home" for the migration.
+    let previous_home = load_existing_profile(sandbox_home).map(|p| p.guest_home());
     let profile = DeviceProfile::generate();
     save_profile(&path, &profile)?;
-    Ok(profile)
+    let guest_home_sync = sync_guest_home_references(
+        sandbox_home,
+        &profile.guest_home(),
+        previous_home.as_deref(),
+    )?;
+    Ok(RotationOutcome {
+        profile,
+        guest_home_sync,
+    })
 }
 
 /// Loads an existing `DeviceProfile` if present without creating one.
@@ -403,7 +430,7 @@ pub fn load_existing_profile(sandbox_home: &Path) -> Option<DeviceProfile> {
     }
 }
 
-fn save_profile(path: &Path, profile: &DeviceProfile) -> Result<()> {
+pub(crate) fn save_profile(path: &Path, profile: &DeviceProfile) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
@@ -525,7 +552,7 @@ mod tests {
         let p2 = load_or_create_profile(&home).unwrap();
         assert_eq!(p1, p2);
 
-        let p3 = regenerate_profile(&home).unwrap();
+        let p3 = rotate_profile(&home).unwrap().profile;
         assert_ne!(p1.machine_id, p3.machine_id);
         assert_ne!(p1.boot_id, p3.boot_id);
 

@@ -5,12 +5,14 @@ mod config;
 mod control;
 mod daemon;
 mod device_identity;
+mod guest_home_migration;
 mod killswitch;
 mod paths;
 mod probe;
 mod proxy;
 mod relay;
 mod sandbox;
+mod sandbox_registry;
 mod sidecar;
 mod tun_net;
 mod upstream;
@@ -19,10 +21,10 @@ mod watchdog;
 use anyhow::{Context, Result};
 use clap::Parser;
 use claude_bin::{resolve_claude_binary, which_in_path};
-use cli::{AccountAction, Cli, Command, NetAction, RunOpts};
+use cli::{AccountAction, Cli, Command, NetAction, RunOpts, SandboxAction};
 use config::{
-    AccountPromptMode, Config, MacOsBackend, SandboxNetStack, SidecarEngine, load_config,
-    proxies_dir, save_config, write_default_config,
+    AccountPromptMode, Config, MacOsBackend, MacOsMicroVmEngine, SandboxNetStack, SidecarEngine,
+    load_config, proxies_dir, save_config, write_default_config,
 };
 use control::{
     ControlRequest, SessionMeta, count_active_shared_clients, list_active_session_sockets,
@@ -287,7 +289,6 @@ async fn real_main(cli: Cli) -> Result<i32> {
         Some(Command::Login {
             account,
             set_default,
-            browser_callback,
         }) => {
             let opts = RunOpts {
                 proxy: None,
@@ -295,9 +296,10 @@ async fn real_main(cli: Cli) -> Result<i32> {
                 pick_account: false,
                 claude_args: vec!["auth".into(), "login".into()],
             };
-            run_login_command(cfg, &cfg_path, opts, set_default, browser_callback).await
+            run_login_command(cfg, &cfg_path, opts, set_default).await
         }
         Some(Command::Account { action }) => run_account_command(cfg, &cfg_path, action).await,
+        Some(Command::Sandbox { action }) => run_sandbox_command(&cfg, action).await,
         Some(Command::Shell { opts }) => {
             let has_net_override = has_session_net_override(&opts);
             let default_account = cfg.claude.pool.clone();
@@ -328,7 +330,6 @@ async fn real_main(cli: Cli) -> Result<i32> {
                 SandboxTarget::Shell {
                     args: opts.claude_args,
                 },
-                false,
                 has_net_override,
             )
             .await?;
@@ -382,7 +383,6 @@ async fn real_main(cli: Cli) -> Result<i32> {
                     resolved,
                     args: opts.claude_args,
                 },
-                false,
                 has_net_override,
             )
             .await?;
@@ -545,7 +545,6 @@ async fn run_login_command(
     cfg_path: &std::path::Path,
     opts: RunOpts,
     set_default: bool,
-    browser_callback: bool,
 ) -> Result<i32> {
     let has_net_override = has_session_net_override(&opts);
     let explicit_account_given = opts.account.is_some();
@@ -594,11 +593,9 @@ async fn run_login_command(
             );
         }
     }
-    if !browser_callback {
-        eprintln!(
-            "[sandbox-claude] Using native code-paste OAuth flow inside strict network sandbox (pass --browser-callback to allow localhost redirect)."
-        );
-    }
+    eprintln!(
+        "[sandbox-claude] Using native code-paste OAuth flow inside the strict network sandbox: open the printed URL in your browser and paste the code back here."
+    );
     let resolved = resolve_claude_for_session(&cfg)?;
     let is_shared = cfg.claude.shared;
     let code = run_sandboxed_session(
@@ -610,7 +607,6 @@ async fn run_login_command(
             resolved,
             args: opts.claude_args,
         },
-        browser_callback,
         has_net_override,
     )
     .await?;
@@ -869,11 +865,7 @@ async fn run_account_command(
             }
             Ok(0)
         }
-        AccountAction::Login {
-            name,
-            set_default,
-            browser_callback,
-        } => {
+        AccountAction::Login { name, set_default } => {
             // `sc account` always manages the shared account pool, regardless of `[claude] shared`.
             cfg.claude.shared = true;
             let opts = RunOpts {
@@ -882,7 +874,7 @@ async fn run_account_command(
                 pick_account: false,
                 claude_args: vec!["auth".into(), "login".into()],
             };
-            run_login_command(cfg, cfg_path, opts, set_default, browser_callback).await
+            run_login_command(cfg, cfg_path, opts, set_default).await
         }
         AccountAction::Rename { old_name, new_name } => {
             let (old_clean, new_clean) = account::rename_account(&root, &old_name, &new_name)?;
@@ -921,9 +913,12 @@ async fn run_account_command(
             let home_dir = account::account_dir(&root, &target_name).join("home");
             let profile_path = device_identity::profile_path_for_sandbox_home(&home_dir);
             let profile = if rotate {
-                let p = device_identity::regenerate_profile(&home_dir)?;
+                let outcome = device_identity::rotate_profile(&home_dir)?;
                 println!("Rotated Linux virtual device identity for account `{}`:", target_name);
-                p
+                if let Some(summary) = outcome.guest_home_sync.summary() {
+                    println!("  sandbox home:  {summary}");
+                }
+                outcome.profile
             } else {
                 let existed = device_identity::load_existing_profile(&home_dir).is_some();
                 let p = device_identity::load_or_create_profile(&home_dir)?;
@@ -933,6 +928,22 @@ async fn run_account_command(
                     println!(
                         "Initialized Linux virtual device identity for account `{}`:",
                         target_name
+                    );
+                }
+                let stale = guest_home_migration::collect_stale_guest_homes(
+                    &home_dir,
+                    &sandbox::effective_guest_home(&cfg, &p),
+                    false,
+                );
+                if !stale.is_empty() {
+                    println!(
+                        "  note:          the sandbox home still references {}; they are rewritten to `{}` on the next sandbox launch",
+                        stale
+                            .iter()
+                            .map(|h| format!("`{h}`"))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        sandbox::effective_guest_home(&cfg, &p),
                     );
                 }
                 p
@@ -954,6 +965,519 @@ async fn run_account_command(
                 profile.mem_total_kb,
                 (profile.mem_total_kb + 524_288) / 1_048_576
             );
+            Ok(0)
+        }
+    }
+}
+
+/// Live sessions per scope: registration files written by every launch, plus any standalone
+/// session that still only exposes a control socket (started before registrations existed).
+async fn collect_active_sessions(run_dir: &std::path::Path) -> Vec<sandbox_registry::ActiveSession> {
+    let mut sessions = sandbox_registry::active_sessions(run_dir);
+    let known: std::collections::HashSet<u32> = sessions.iter().map(|s| s.pid).collect();
+    for (_pid, sock) in list_active_session_sockets(run_dir, None) {
+        let Ok(resp) = send_control_request(&sock, &ControlRequest::Status).await else {
+            continue;
+        };
+        let Some(st) = resp.status else {
+            continue;
+        };
+        // The shared egress daemon is not a sandbox session and owns no scope home.
+        if st.is_shared_daemon || known.contains(&st.pid) {
+            continue;
+        }
+        sessions.push(sandbox_registry::ActiveSession {
+            pid: st.pid,
+            scope: st.claude_scope,
+            workspace: st.workspace,
+            started: String::new(),
+        });
+    }
+    sessions.sort_by_key(|s| s.pid);
+    sessions
+}
+
+fn sessions_of<'a>(
+    sessions: &'a [sandbox_registry::ActiveSession],
+    label: &str,
+) -> Vec<&'a sandbox_registry::ActiveSession> {
+    sessions.iter().filter(|s| s.scope == label).collect()
+}
+
+fn scope_last_used(scope: &sandbox_registry::SandboxScope) -> String {
+    if let Some(meta) = scope.meta() {
+        return sandbox_registry::format_timestamp(&meta.last_used);
+    }
+    scope
+        .dir_mtime()
+        .map(|ts| {
+            chrono::DateTime::<chrono::Local>::from(ts)
+                .format("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| "-".to_string())
+}
+
+fn scope_json(
+    scope: &sandbox_registry::SandboxScope,
+    sessions: &[sandbox_registry::ActiveSession],
+    default_pool: &str,
+) -> serde_json::Value {
+    let usage = scope.usage();
+    let profile = scope.profile();
+    let meta = scope.meta();
+    let live = sessions_of(sessions, &scope.label());
+    serde_json::json!({
+        "scope": scope.label(),
+        "kind": scope.kind.as_str(),
+        "name": scope.name,
+        "is_default_pool": scope.kind == sandbox_registry::ScopeKind::Shared
+            && scope.name == default_pool,
+        "dir": scope.dir,
+        "home": scope.home(),
+        "claude_config_dir": scope.claude_config_dir(),
+        "usage": {
+            "bytes": usage.bytes,
+            "files": usage.files,
+            "human": sandbox_registry::format_bytes(usage.bytes),
+        },
+        "workspace": meta.as_ref().map(|m| m.workspace.clone()),
+        "first_seen": meta.as_ref().map(|m| m.first_seen.clone()),
+        "last_used": meta.as_ref().map(|m| m.last_used.clone()),
+        "device_profile": profile.as_ref().map(|p| serde_json::json!({
+            "hostname": p.hostname,
+            "username": p.username,
+            "uid": p.uid,
+            "gid": p.gid,
+            "machine_id": p.machine_id,
+            "mac_address": p.mac_address,
+            "cpu_model": p.cpu_model,
+            "cpu_cores": p.cpu_cores,
+            "mem_total_kb": p.mem_total_kb,
+        })),
+        "applied_guest_home": scope.applied_guest_home(),
+        "sessions": live
+            .iter()
+            .map(|s| serde_json::json!({
+                "pid": s.pid,
+                "workspace": s.workspace,
+                "started": s.started,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// Best-effort cleanup of the macOS Lima MicroVM instance backing a scope, so `sc sandbox rm`
+/// does not leak a VM under `~/.lima`.
+fn remove_lima_instance_best_effort(cfg: &Config, scope: &sandbox_registry::SandboxScope) {
+    if !cfg!(target_os = "macos")
+        || cfg.macos.backend != MacOsBackend::Microvm
+        || cfg.macos.microvm.engine != MacOsMicroVmEngine::Lima
+    {
+        return;
+    }
+    let instance = format!(
+        "sc-{}",
+        sandbox::macos_vm::sanitize_vm_instance_slug(&scope.label())
+    );
+    let Ok(limactl) = sandbox::macos_vm::resolve_microvm_binary(&cfg.macos.microvm) else {
+        return;
+    };
+    match std::process::Command::new(&limactl)
+        .args(["delete", "--force", &instance])
+        .status()
+    {
+        Ok(status) if status.success() => {
+            println!("Deleted Lima MicroVM instance `{instance}`.");
+        }
+        Ok(status) => eprintln!(
+            "[sandbox-claude] warning: `limactl delete --force {instance}` exited with {status}; delete it manually if it still exists"
+        ),
+        Err(err) => eprintln!(
+            "[sandbox-claude] warning: failed to run `limactl delete --force {instance}`: {err}"
+        ),
+    }
+}
+
+async fn run_sandbox_command(cfg: &Config, action: Option<SandboxAction>) -> Result<i32> {
+    let root = data_root()?;
+    let run_dir = root.join("run");
+    let default_pool = paths::sanitize_name(&cfg.claude.pool);
+    let sessions = collect_active_sessions(&run_dir).await;
+
+    match action.unwrap_or(SandboxAction::List { json: false }) {
+        SandboxAction::List { json } => {
+            let scopes = sandbox_registry::discover_scopes(&root)?;
+            if scopes.is_empty() {
+                println!(
+                    "No sandbox scopes under {} yet (launch `sc` or `sc shell` once to create one).",
+                    root.display()
+                );
+                return Ok(0);
+            }
+
+            if json {
+                let items: Vec<serde_json::Value> = scopes
+                    .iter()
+                    .map(|s| scope_json(s, &sessions, &default_pool))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&items)?);
+                return Ok(0);
+            }
+
+            let mut rows: Vec<[String; 7]> = Vec::with_capacity(scopes.len());
+            let mut total_bytes = 0u64;
+            let mut total_files = 0usize;
+            for scope in &scopes {
+                let usage = scope.usage();
+                total_bytes += usage.bytes;
+                total_files += usage.files;
+                let is_default = scope.kind == sandbox_registry::ScopeKind::Shared
+                    && scope.name == default_pool;
+                let live = sessions_of(&sessions, &scope.label());
+                let user = scope
+                    .profile()
+                    .map(|p| p.username)
+                    .unwrap_or_else(|| "-".to_string());
+                let workspace = scope
+                    .meta()
+                    .map(|m| m.workspace)
+                    .unwrap_or_else(|| "-".to_string());
+                rows.push([
+                    format!("{}{}", if is_default { "*" } else { " " }, scope.label()),
+                    scope.kind.as_str().to_string(),
+                    user,
+                    sandbox_registry::format_bytes(usage.bytes),
+                    scope_last_used(scope),
+                    if live.is_empty() {
+                        "idle".to_string()
+                    } else {
+                        format!("running({})", live.len())
+                    },
+                    workspace,
+                ]);
+            }
+
+            let headers = [
+                "SCOPE",
+                "KIND",
+                "USER",
+                "SIZE",
+                "LAST USED",
+                "STATE",
+                "WORKSPACE",
+            ];
+            let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+            for row in &rows {
+                for (idx, cell) in row.iter().enumerate() {
+                    widths[idx] = widths[idx].max(cell.chars().count());
+                }
+            }
+            let render = |cells: &[String; 7]| {
+                cells
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, cell)| {
+                        if idx + 1 == cells.len() {
+                            cell.clone()
+                        } else {
+                            format!("{cell:<width$}", width = widths[idx])
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ")
+            };
+            println!("{}", render(&headers.map(str::to_string)));
+            for row in &rows {
+                println!("{}", render(row));
+            }
+            println!(
+                "\n{} scope(s), {} in {} file(s) under {}",
+                scopes.len(),
+                sandbox_registry::format_bytes(total_bytes),
+                total_files,
+                root.display()
+            );
+            println!("* = default account pool (`[claude] pool`)");
+            println!(
+                "Details: `sc sandbox info <scope>` · delete: `sc sandbox rm <scope>` · clean up: `sc sandbox prune`"
+            );
+            Ok(0)
+        }
+
+        SandboxAction::Info { scope: target, json } => {
+            let scope = sandbox_registry::resolve_scope(&root, &target)?;
+            let label = scope.label();
+            let is_default = scope.kind == sandbox_registry::ScopeKind::Shared
+                && scope.name == default_pool;
+            let usage = scope.usage();
+            let profile = scope.profile();
+            let meta = scope.meta();
+            let live = sessions_of(&sessions, &label);
+            let account = account::inspect_pool_dir(&scope.dir, &scope.name, is_default);
+
+            // Stale `/home/<previous virtual user>` references are only meaningful when this
+            // configuration really mounts the sandbox home at a synthetic guest `$HOME`.
+            let guest_home = profile.as_ref().and_then(|p| {
+                sandbox::uses_device_profile(cfg).then(|| sandbox::effective_guest_home(cfg, p))
+            });
+            let stale = guest_home
+                .as_deref()
+                .map(|home| guest_home_migration::collect_stale_guest_homes(&scope.home(), home, false))
+                .unwrap_or_default();
+
+            if json {
+                let mut value = scope_json(&scope, &sessions, &default_pool);
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert(
+                        "claude_account".into(),
+                        serde_json::json!({
+                            "logged_in": account.logged_in,
+                            "email": account.email,
+                            "organization": account.organization,
+                            "account_uuid": account.account_uuid,
+                        }),
+                    );
+                    obj.insert(
+                        "guest_home".into(),
+                        guest_home
+                            .clone()
+                            .map(serde_json::Value::String)
+                            .unwrap_or(serde_json::Value::Null),
+                    );
+                    obj.insert(
+                        "stale_guest_home_refs".into(),
+                        serde_json::to_value(&stale)?,
+                    );
+                }
+                println!("{}", serde_json::to_string_pretty(&value)?);
+                return Ok(0);
+            }
+
+            println!(
+                "Scope:             {label} ({}{})",
+                match scope.kind {
+                    sandbox_registry::ScopeKind::Shared => "shared account pool",
+                    sandbox_registry::ScopeKind::Isolated => "isolated per-workspace sandbox",
+                },
+                if is_default { ", default" } else { "" }
+            );
+            println!("Directory:         {}", scope.dir.display());
+            println!("Sandbox HOME:      {}", scope.home().display());
+            println!("Claude config dir: {}", scope.claude_config_dir().display());
+            println!(
+                "Disk usage:        {} in {} file(s)",
+                sandbox_registry::format_bytes(usage.bytes),
+                usage.files
+            );
+            match &meta {
+                Some(m) => {
+                    println!("Workspace:         {}", m.workspace);
+                    println!(
+                        "First seen:        {}",
+                        sandbox_registry::format_timestamp(&m.first_seen)
+                    );
+                    println!("Last used:         {}", sandbox_registry::format_timestamp(&m.last_used));
+                }
+                None => println!(
+                    "Workspace:         unknown (launched before scope metadata was recorded); last touched {}",
+                    scope_last_used(&scope)
+                ),
+            }
+
+            match &profile {
+                Some(p) => {
+                    println!(
+                        "Device identity:   {} (uid {}, gid {}) on {}",
+                        p.username, p.uid, p.gid, p.hostname
+                    );
+                    println!("  machine-id:      {}", p.machine_id);
+                    println!("  mac address:     {}", p.mac_address);
+                    println!(
+                        "  cpu / memory:    {} ({} cores) / {} KiB",
+                        p.cpu_model, p.cpu_cores, p.mem_total_kb
+                    );
+                    if let Some(home) = &guest_home {
+                        println!(
+                            "  guest HOME:      {home} (applied: {})",
+                            scope.applied_guest_home().unwrap_or_else(|| "not recorded".into())
+                        );
+                        if stale.is_empty() {
+                            println!("  stale refs:      none");
+                        } else {
+                            println!(
+                                "  stale refs:      {} (rewritten automatically on the next sandbox launch)",
+                                stale
+                                    .iter()
+                                    .map(|h| format!("`{h}`"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            );
+                        }
+                    }
+                }
+                None => println!("Device identity:   none generated yet"),
+            }
+
+            println!("Claude account:    {}", account.status_summary());
+            if live.is_empty() {
+                println!("Live sessions:     none");
+            } else {
+                println!("Live sessions:     {}", live.len());
+                for s in &live {
+                    println!(
+                        "  PID {:<8} workspace {}{}",
+                        s.pid,
+                        s.workspace,
+                        if s.started.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " (started {})",
+                                sandbox_registry::format_timestamp(&s.started)
+                            )
+                        }
+                    );
+                }
+            }
+            Ok(0)
+        }
+
+        SandboxAction::Rm {
+            scope: target,
+            force,
+        } => {
+            let scope = sandbox_registry::resolve_scope(&root, &target)?;
+            let label = scope.label();
+            sandbox_registry::ensure_removable(&root, &scope)?;
+
+            let live = sessions_of(&sessions, &label);
+            if !live.is_empty() && !force {
+                anyhow::bail!(
+                    "scope `{label}` is in use by {} live session(s) (PID {}); close them first or pass --force",
+                    live.len(),
+                    live.iter()
+                        .map(|s| s.pid.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            let is_default = scope.kind == sandbox_registry::ScopeKind::Shared
+                && scope.name == default_pool;
+            if is_default && !force {
+                anyhow::bail!(
+                    "refusing to remove the default account pool `{label}` (switch default via `sc account use <other>` first, or pass --force)"
+                );
+            }
+            if scope.kind == sandbox_registry::ScopeKind::Shared {
+                eprintln!(
+                    "[sandbox-claude] note: removing a shared pool also deletes the Claude account login state stored in it (same as `sc account rm`)."
+                );
+            }
+
+            let usage = scope.usage();
+            remove_lima_instance_best_effort(cfg, &scope);
+            std::fs::remove_dir_all(&scope.dir).with_context(|| {
+                format!("failed to remove sandbox scope directory {}", scope.dir.display())
+            })?;
+            println!(
+                "Removed {label} ({}, {} file(s)) -> {}",
+                sandbox_registry::format_bytes(usage.bytes),
+                usage.files,
+                scope.dir.display()
+            );
+            if is_default {
+                println!(
+                    "Hint: `{label}` was the default account pool; run `sc account use <other>` or `sc login`."
+                );
+            }
+            Ok(0)
+        }
+
+        SandboxAction::Prune { dry_run } => {
+            let mut removed = 0usize;
+            let mut freed = 0u64;
+            let mut skipped: Vec<String> = Vec::new();
+
+            for dir in sandbox_registry::stale_staging_dirs(&root) {
+                let usage = sandbox_registry::dir_usage(&dir);
+                if dry_run {
+                    println!(
+                        "would remove leftover login staging {} ({})",
+                        dir.display(),
+                        sandbox_registry::format_bytes(usage.bytes)
+                    );
+                } else {
+                    std::fs::remove_dir_all(&dir).with_context(|| {
+                        format!("failed to remove staging directory {}", dir.display())
+                    })?;
+                    println!(
+                        "removed leftover login staging {} ({})",
+                        dir.display(),
+                        sandbox_registry::format_bytes(usage.bytes)
+                    );
+                }
+                removed += 1;
+                freed = freed.saturating_add(usage.bytes);
+            }
+
+            for scope in sandbox_registry::discover_scopes(&root)? {
+                if scope.kind != sandbox_registry::ScopeKind::Isolated {
+                    continue;
+                }
+                let label = scope.label();
+                if !sessions_of(&sessions, &label).is_empty() {
+                    skipped.push(format!("{label}: in use by a live session"));
+                    continue;
+                }
+                let Some(meta) = scope.meta() else {
+                    skipped.push(format!(
+                        "{label}: no recorded workspace (delete explicitly with `sc sandbox rm {label}`)"
+                    ));
+                    continue;
+                };
+                if std::path::Path::new(&meta.workspace).exists() {
+                    continue;
+                }
+
+                let usage = scope.usage();
+                if dry_run {
+                    println!(
+                        "would remove orphaned {label} (workspace {} is gone, {})",
+                        meta.workspace,
+                        sandbox_registry::format_bytes(usage.bytes)
+                    );
+                } else {
+                    sandbox_registry::ensure_removable(&root, &scope)?;
+                    std::fs::remove_dir_all(&scope.dir).with_context(|| {
+                        format!("failed to remove sandbox scope directory {}", scope.dir.display())
+                    })?;
+                    println!(
+                        "removed orphaned {label} (workspace {} is gone, {})",
+                        meta.workspace,
+                        sandbox_registry::format_bytes(usage.bytes)
+                    );
+                }
+                removed += 1;
+                freed = freed.saturating_add(usage.bytes);
+            }
+
+            for line in &skipped {
+                println!("skipped {line}");
+            }
+            if removed == 0 {
+                println!("Nothing to prune.");
+            } else if dry_run {
+                println!(
+                    "Would remove {removed} directory(ies), freeing {} (re-run without --dry-run).",
+                    sandbox_registry::format_bytes(freed)
+                );
+            } else {
+                println!(
+                    "Removed {removed} directory(ies), freed {}.",
+                    sandbox_registry::format_bytes(freed)
+                );
+            }
             Ok(0)
         }
     }
@@ -1089,7 +1613,10 @@ async fn run_use_command(
             cfg.network.sidecar.engine, cfg.network.sidecar.config
         )
     } else if !cfg.network.upstream.is_empty() {
-        format!("upstream {}", cfg.network.upstream)
+        format!(
+            "upstream {}",
+            crate::sidecar::redact_url_credentials(&cfg.network.upstream)
+        )
     } else if !cfg.network.bind_interface.is_empty() {
         format!("interface {}", cfg.network.bind_interface)
     } else {
@@ -1185,10 +1712,27 @@ async fn run_sandboxed_session(
     paths: GatePaths,
     workspace: PathBuf,
     target: SandboxTarget,
-    allow_host_loopback_login: bool,
     has_net_override: bool,
 ) -> Result<i32> {
     let pid = std::process::id();
+
+    // `sc sandbox list|info|rm|prune` needs to know which scope a live session uses and which
+    // workspace a scope belongs to; both are refreshed here and cleaned up when the session ends.
+    let _session_registration = sandbox_registry::SessionRegistration::register(
+        &paths.run_dir,
+        pid,
+        &paths.scope_label,
+        &workspace,
+    )?;
+    if let Err(err) = sandbox_registry::record_scope_launch(
+        &paths.sandbox_home,
+        &paths.scope_label,
+        &workspace,
+    ) {
+        eprintln!(
+            "[sandbox-claude] warning: failed to record sandbox scope metadata: {err:#}"
+        );
+    }
 
     // 1. Mandatory fail-closed gate: refuse to start if TUN + independent egress is not configured
     cfg.network.validate_tun_configured()?;
@@ -1209,8 +1753,26 @@ async fn run_sandboxed_session(
     let check_timeout_sec = cfg.network.tun.check_timeout_sec.max(2);
 
     // Shared Egress Fast Path: all sandboxes share ONE `tun0` netns (Linux) + ONE Gate + ONE Sidecar + ONE Kill-Switch!
-    if cfg.network.shared_egress && !has_net_override && !allow_host_loopback_login {
+    if cfg.network.shared_egress && !has_net_override {
         let ep = ensure_shared_daemon(&cfg, cfg_path, &paths.run_dir, &paths.logs_dir).await?;
+
+        // The shared egress is one network namespace: other scopes' loopback listeners and
+        // abstract Unix sockets are reachable from this session (and vice versa).
+        let mut other_scopes: Vec<String> = sandbox_registry::active_sessions(&paths.run_dir)
+            .into_iter()
+            .filter(|s| s.pid != pid && s.scope != paths.scope_label)
+            .map(|s| s.scope)
+            .collect();
+        other_scopes.sort();
+        other_scopes.dedup();
+        if !other_scopes.is_empty() {
+            eprintln!(
+                "[sandbox-claude] note: shared egress = shared network namespace; sessions of {} \
+                 can reach this session's 127.0.0.1 listeners if they also use the shared egress. \
+                 Set `[network] shared_egress = false` for per-session network isolation.",
+                other_scopes.join(", ")
+            );
+        }
 
         // If Kill-Switch is currently tripped on the shared egress, attempt verified auto-resume
         // (hot-restarting Sidecar with updated physical NIC IP if needed) before checking claude.ai!
@@ -1308,7 +1870,6 @@ async fn run_sandboxed_session(
             ep.proxy_token,
             ep.tun_holder_pid,
             ep.resolv_conf_path.map(PathBuf::from),
-            false,
         )?;
 
         return run_sandbox(&spec).await;
@@ -1330,7 +1891,7 @@ async fn run_sandboxed_session(
             "[sandbox-claude] Isolated sidecar `{}` ({}) active -> {} (host proxy/TUN untouched; log: {})",
             handle.engine,
             handle.binary_path.display(),
-            handle.upstream_url,
+            handle.display_url,
             handle.log_path.display()
         );
         Some(handle)
@@ -1349,7 +1910,7 @@ async fn run_sandboxed_session(
         cfg.network.block_private_ips,
     )?;
     if let Some(h) = &sidecar_handle {
-        dialer_val.raw_label = format!("sidecar:{}({})", h.engine, h.upstream_url);
+        dialer_val.raw_label = h.label();
     }
     let shared_dialer = SharedDialer::new(Arc::new(dialer_val));
 
@@ -1483,7 +2044,6 @@ async fn run_sandboxed_session(
         raw_proxy_token,
         None,
         None,
-        allow_host_loopback_login,
     )?;
 
     let exit_code = run_sandbox(&spec).await;
@@ -1730,6 +2290,9 @@ fn simplify_egress_detail(action: &str, target: &str, detail: &str) -> String {
 }
 
 fn format_log_line(raw_line: &str, use_color: bool) -> String {
+    // Logs written by older versions may still carry raw control characters from the sandbox.
+    let raw_line = proxy::sanitize_log_text(raw_line);
+    let raw_line = raw_line.as_ref();
     let Some((ts, rest)) = split_log_timestamp(raw_line) else {
         return raw_line.to_string();
     };
@@ -1790,6 +2353,7 @@ fn format_log_line(raw_line: &str, use_color: bool) -> String {
             "BLOCKED" => ("✗ BLOCKED", "\x1b[1;31m", "\x1b[31m", true),
             "KILLSWITCH" => ("! KILLSW ", "\x1b[1;35m", "\x1b[35m", true),
             "UPSTREAM_ERR" => ("! UPSTRM ", "\x1b[1;33m", "\x1b[33m", true),
+            "DIAL_ERR" => ("• DIAL   ", "\x1b[33m", "\x1b[90m", false),
             _ => ("• OTHER  ", "\x1b[36m", "\x1b[90m", false),
         };
 
@@ -2186,6 +2750,44 @@ async fn run_logs(
     Ok(0)
 }
 
+/// `sc doctor`: lists bind-mount sources of the current directory's launch plan that reveal the
+/// host user through the sandbox's `/proc/self/mountinfo` (informational, never fails doctor).
+#[cfg(target_os = "linux")]
+fn doctor_mountinfo_exposure(cfg: &Config) {
+    let inspect = || -> Result<Vec<sandbox::linux::ExposedBindSource>> {
+        let workspace = std::env::current_dir()?;
+        let paths = GatePaths::resolve(cfg.claude.shared, &cfg.claude.pool, None, &workspace)?;
+        let target = match resolve_claude_binary(cfg.claude.binary.as_deref()) {
+            Ok(resolved) => SandboxTarget::Claude {
+                resolved,
+                args: Vec::new(),
+            },
+            Err(_) => SandboxTarget::Shell { args: Vec::new() },
+        };
+        let spec = SandboxSpec::build_for_inspection(workspace, paths, target, cfg.clone())?;
+        sandbox::linux::inspect_mountinfo_exposure(&spec)
+    };
+    match inspect() {
+        Ok(exposed) if exposed.is_empty() => {
+            println!("Mountinfo paths:   OK (no bind source reveals the host user)");
+        }
+        Ok(exposed) => {
+            println!(
+                "Mountinfo paths:   {} bind source(s) reveal the host user in the sandbox's /proc/self/mountinfo:",
+                exposed.len()
+            );
+            for e in &exposed {
+                println!("                   {} -> {}", e.host_path, e.guest_path);
+            }
+            println!(
+                "                   (kernel behaviour, cannot be hidden inside the sandbox; only sources whose resolved \
+                 path is outside $HOME and free of the username stay neutral)"
+            );
+        }
+        Err(e) => println!("Mountinfo paths:   not checked ({:#})", e),
+    }
+}
+
 async fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<i32> {
     println!("sandbox-claude doctor");
     println!("---------------------");
@@ -2311,6 +2913,9 @@ async fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<i32> {
                 println!("Sandbox backend:   MISSING (`bwrap` not found; install bubblewrap)");
             }
         }
+        for line in sandbox::linux::kernel_hardening_report() {
+            println!("{line}");
+        }
         println!(
             "Device privacy:    {} (os_id={}, hw_proc={}, hide_markers={}, virtual_ws={})",
             if cfg.privacy.enabled { "ENABLED" } else { "disabled" },
@@ -2319,6 +2924,7 @@ async fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<i32> {
             cfg.privacy.hide_sandbox_markers,
             cfg.privacy.virtual_workspace,
         );
+        doctor_mountinfo_exposure(cfg);
         let tun_dev = std::path::Path::new("/dev/net/tun");
         if tun_dev.exists() {
             println!("Rootless TUN dev:  OK (/dev/net/tun available for the `tun` virtual NIC stack)");

@@ -392,6 +392,46 @@ fn append_configured_mounts(
     Ok(())
 }
 
+/// Protects the read-write workspace: Git metadata binds planned by
+/// [`crate::sandbox::workspace_guard`] (`.git` as its own mount point so it cannot be swapped out,
+/// `config` / `hooks` / gitlink read-only), then `deny_workspace_paths` masks. Symlinked entries
+/// refuse the launch, so a previous session cannot steer these binds at host paths.
+fn append_workspace_protection(
+    spec: &SandboxSpec,
+    guest_workspace: &Path,
+    pre_args: &mut Vec<String>,
+    ro_bind_data: &mut Vec<(String, String)>,
+) -> Result<()> {
+    if spec.config.filesystem.protect_git_hooks {
+        let guard = match &spec.workspace_guard {
+            Some(guard) => guard.clone(),
+            None => std::sync::Arc::new(crate::sandbox::workspace_guard::inspect(&spec.workspace)?),
+        };
+        for bind in &guard.binds {
+            pre_args.extend([
+                if bind.read_only { "--ro-bind" } else { "--bind" }.into(),
+                spec.workspace.join(&bind.rel).to_string_lossy().into_owned(),
+                guest_workspace.join(&bind.rel).to_string_lossy().into_owned(),
+            ]);
+        }
+    }
+
+    for rel in &spec.config.filesystem.deny_workspace_paths {
+        let Some(host_full) =
+            crate::sandbox::workspace_guard::resolve_deny_path(&spec.workspace, rel)?
+        else {
+            continue;
+        };
+        let guest_full = guest_workspace.join(rel);
+        if host_full.is_file() {
+            ro_bind_data.push((guest_full.to_string_lossy().into_owned(), String::new()));
+        } else if host_full.is_dir() {
+            pre_args.extend(["--tmpfs".into(), guest_full.to_string_lossy().into_owned()]);
+        }
+    }
+    Ok(())
+}
+
 /// Builds the complete `bwrap` launch plan for Linux proxy/loopback namespace isolation.
 pub fn build_bwrap_plan(spec: &SandboxSpec, self_exe: &Path) -> Result<BwrapLaunchPlan> {
     let mut pre_args: Vec<String> = Vec::new();
@@ -413,10 +453,6 @@ pub fn build_bwrap_plan(spec: &SandboxSpec, self_exe: &Path) -> Result<BwrapLaun
 
     // 1. Namespace isolation (PID / IPC / UTS / Mount / User + Network)
     pre_args.push("--unshare-all".into());
-    if spec.allow_host_loopback_login {
-        // Only for `sandbox-claude login --browser-callback` so host browser can hit localhost callback
-        pre_args.push("--share-net".into());
-    }
     push_identity_namespace_args(&mut pre_args, spec, None);
     pre_args.push("--die-with-parent".into());
     pre_args.push("--clearenv".into());
@@ -466,6 +502,7 @@ pub fn build_bwrap_plan(spec: &SandboxSpec, self_exe: &Path) -> Result<BwrapLaun
     }
 
     // Extra user-configured read-only binds
+    crate::sandbox::warn_on_same_path_mounts(spec, remap_toolchains);
     for extra in &spec.config.filesystem.extra_ro_binds {
         let expanded = expand_tilde(extra, &spec.host_home);
         if expanded.exists() {
@@ -483,29 +520,8 @@ pub fn build_bwrap_plan(spec: &SandboxSpec, self_exe: &Path) -> Result<BwrapLaun
     // workspace so they can expose host paths inside either, but before the protective masks below.
     append_configured_mounts(spec, &guest.home, &guest.workspace, &mut pre_args)?;
 
-    // 8. Protect `.git/hooks` against sandbox-to-host escape via malicious Git hooks
-    if spec.config.filesystem.protect_git_hooks {
-        let host_hooks = spec.workspace.join(".git").join("hooks");
-        if host_hooks.exists() {
-            let guest_hooks = guest.workspace.join(".git").join("hooks");
-            pre_args.extend([
-                "--ro-bind".into(),
-                host_hooks.to_string_lossy().into_owned(),
-                guest_hooks.to_string_lossy().into_owned(),
-            ]);
-        }
-    }
-
-    // 9. Mask any configured denied paths inside workspace
-    for rel in &spec.config.filesystem.deny_workspace_paths {
-        let host_full = spec.workspace.join(rel);
-        let guest_full = guest.workspace.join(rel);
-        if host_full.is_file() {
-            ro_bind_data.push((guest_full.to_string_lossy().into_owned(), String::new()));
-        } else if host_full.is_dir() {
-            pre_args.extend(["--tmpfs".into(), guest_full.to_string_lossy().into_owned()]);
-        }
-    }
+    // 8 + 9. Git metadata protection and `deny_workspace_paths` masks
+    append_workspace_protection(spec, &guest.workspace, &mut pre_args, &mut ro_bind_data)?;
 
     // 10. Mount self binary (for built-in TCP->Unix relay) and resolved Claude binary
     pre_args.extend([
@@ -714,6 +730,7 @@ pub fn build_bwrap_plan_for_tun(
             tc.guest_path.to_string_lossy().into_owned(),
         ]);
     }
+    crate::sandbox::warn_on_same_path_mounts(spec, remap_toolchains);
     for extra in &spec.config.filesystem.extra_ro_binds {
         let expanded = expand_tilde(extra, &spec.host_home);
         if expanded.exists() {
@@ -730,29 +747,8 @@ pub fn build_bwrap_plan_for_tun(
     // 7b. User-configured directory mounts (`[[filesystem.mounts]]`)
     append_configured_mounts(spec, &guest.home, &guest.workspace, &mut pre_args)?;
 
-    // 8. Protect `.git/hooks`
-    if spec.config.filesystem.protect_git_hooks {
-        let host_hooks = spec.workspace.join(".git").join("hooks");
-        if host_hooks.exists() {
-            let guest_hooks = guest.workspace.join(".git").join("hooks");
-            pre_args.extend([
-                "--ro-bind".into(),
-                host_hooks.to_string_lossy().into_owned(),
-                guest_hooks.to_string_lossy().into_owned(),
-            ]);
-        }
-    }
-
-    // 9. Mask configured denied workspace paths
-    for rel in &spec.config.filesystem.deny_workspace_paths {
-        let host_full = spec.workspace.join(rel);
-        let guest_full = guest.workspace.join(rel);
-        if host_full.is_file() {
-            ro_bind_data.push((guest_full.to_string_lossy().into_owned(), String::new()));
-        } else if host_full.is_dir() {
-            pre_args.extend(["--tmpfs".into(), guest_full.to_string_lossy().into_owned()]);
-        }
-    }
+    // 8 + 9. Git metadata protection and `deny_workspace_paths` masks
+    append_workspace_protection(spec, &guest.workspace, &mut pre_args, &mut ro_bind_data)?;
 
     // 10. Mount resolved Claude binary (or pick shell)
     let (guest_target, target_args): (PathBuf, Vec<String>) = match &spec.target {
@@ -824,6 +820,104 @@ pub fn build_bwrap_plan_for_tun(
     })
 }
 
+/// A bind-mount source whose host path reveals the host user. Every bind source shows up in the
+/// sandbox's `/proc/self/mountinfo` as its path inside the source filesystem (e.g.
+/// `/@home/alice/projects/x`); this cannot be hidden from inside the sandbox, only avoided by
+/// keeping sources at neutral host paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExposedBindSource {
+    pub host_path: String,
+    pub guest_path: String,
+}
+
+/// Login name of the effective host user (`getpwuid`), falling back to `$USER`.
+fn host_username() -> Option<String> {
+    // SAFETY: `getpwuid` returns static storage or NULL; the name is copied out immediately and
+    // this runs before any thread could race on the passwd buffer for our purposes.
+    let pw = unsafe { libc::getpwuid(libc::geteuid()) };
+    if !pw.is_null() {
+        let name = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }
+            .to_string_lossy()
+            .into_owned();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    std::env::var("USER").ok().filter(|u| !u.is_empty())
+}
+
+/// Bind sources in `plan` whose host path contains the host username as a path component or lies
+/// under the host home directory.
+pub fn exposed_bind_sources(
+    plan: &BwrapLaunchPlan,
+    host_home: &Path,
+    username: Option<&str>,
+) -> Vec<ExposedBindSource> {
+    let mut out: Vec<ExposedBindSource> = Vec::new();
+    let args = &plan.pre_args;
+    let mut i = 0;
+    while i < args.len() {
+        let is_bind = matches!(
+            args[i].as_str(),
+            "--bind" | "--ro-bind" | "--dev-bind" | "--bind-try" | "--ro-bind-try" | "--dev-bind-try"
+        );
+        if is_bind && i + 2 < args.len() {
+            // The kernel records the resolved source, so judge the path after symlinks: a
+            // `~/x -> /srv/x` symlink shows up in mountinfo as `/srv/x`.
+            let resolved = std::fs::canonicalize(&args[i + 1])
+                .unwrap_or_else(|_| PathBuf::from(&args[i + 1]));
+            let src = resolved.as_path();
+            let reveals = src.starts_with(host_home)
+                || username.is_some_and(|u| {
+                    src.components()
+                        .any(|c| c.as_os_str().to_str() == Some(u))
+                });
+            let shown = src.to_string_lossy().into_owned();
+            if reveals && !out.iter().any(|e| e.host_path == shown) {
+                out.push(ExposedBindSource {
+                    host_path: shown,
+                    guest_path: args[i + 2].clone(),
+                });
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Builds the TUN launch plan (the one regular Linux sessions use) and reports its host-revealing
+/// bind sources (for `sc doctor`).
+pub fn inspect_mountinfo_exposure(spec: &SandboxSpec) -> Result<Vec<ExposedBindSource>> {
+    let resolv = spec.paths.run_dir.join("resolv-doctor.conf");
+    let plan = build_bwrap_plan_for_tun(spec, &resolv, 0, 0)?;
+    Ok(exposed_bind_sources(
+        &plan,
+        &spec.host_home,
+        host_username().as_deref(),
+    ))
+}
+
+/// One-line launch notice when device-identity masking is on but bind sources still reveal the
+/// host user through `/proc/self/mountinfo`.
+#[cfg(target_os = "linux")]
+fn warn_mountinfo_exposure(spec: &SandboxSpec, plan: &BwrapLaunchPlan) {
+    let privacy = &spec.config.privacy;
+    if !(privacy.enabled && (privacy.mask_os_identity || privacy.virtual_workspace)) {
+        return;
+    }
+    let exposed = exposed_bind_sources(plan, &spec.host_home, host_username().as_deref());
+    if !exposed.is_empty() {
+        eprintln!(
+            "[sandbox-claude] privacy note: {} bind source(s) reveal the host user via \
+             /proc/self/mountinfo (e.g. {}). Run `sc doctor` for the list and how to move them.",
+            exposed.len(),
+            exposed[0].host_path
+        );
+    }
+}
+
 /// Creates a readable, seeked-to-0 in-memory file descriptor (`memfd_create` with `pipe2` fallback)
 /// tagged with `CLOEXEC` in the parent process so concurrent threads never leak it.
 #[cfg(target_os = "linux")]
@@ -877,6 +971,181 @@ fn write_all_fd(fd: std::os::fd::RawFd, mut data: &[u8]) -> std::io::Result<()> 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+struct LinuxHardening {
+    disable_userns: bool,
+    seccomp_filter: Option<Vec<u8>>,
+}
+
+/// True when the installed `bwrap` understands `flag` (probed once from `bwrap --help`).
+#[cfg(target_os = "linux")]
+fn bwrap_supports(flag: &str) -> bool {
+    use std::sync::OnceLock;
+    static HELP: OnceLock<String> = OnceLock::new();
+    HELP.get_or_init(|| {
+        std::process::Command::new("bwrap")
+            .arg("--help")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    })
+    .split_whitespace()
+    .any(|word| word == flag)
+}
+
+/// Whether the kernel still honours `TIOCSTI` for unprivileged callers
+/// (`dev.tty.legacy_tiocsti`, Linux ≥ 6.2; older kernels always do).
+#[cfg(target_os = "linux")]
+fn kernel_allows_tiocsti() -> bool {
+    std::fs::read_to_string("/proc/sys/dev/tty/legacy_tiocsti")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
+
+/// `sc doctor` lines describing the kernel-surface hardening on this host. Host sysctls are
+/// defense in depth: the seccomp filter already blocks those interfaces inside the sandbox.
+#[cfg(target_os = "linux")]
+pub fn kernel_hardening_report() -> Vec<String> {
+    let arch = std::env::consts::ARCH;
+    let filter = if crate::sandbox::seccomp::sandbox_filter().is_some() {
+        "ACTIVE (TIOCSTI/TIOCLINUX, keyctl/add_key/request_key, syslog, bpf, perf_event_open, \
+         userfaultfd → EPERM; io_uring → ENOSYS)"
+            .to_string()
+    } else if kernel_allows_tiocsti() {
+        format!("UNSUPPORTED on {arch} and the kernel allows TIOCSTI: launches are refused")
+    } else {
+        format!(
+            "UNSUPPORTED on {arch} (the kernel blocks TIOCSTI; host keyring, dmesg, bpf and \
+             io_uring stay reachable from the sandbox)"
+        )
+    };
+    let userns = if bwrap_supports("--disable-userns") {
+        "blocked (bwrap --disable-userns)"
+    } else {
+        "ALLOWED (bwrap < 0.8 lacks --disable-userns; upgrade bubblewrap)"
+    };
+
+    // (sysctl, recommended minimum, or `None` when the recommended value is exactly 0)
+    let checks: [(&str, Option<i64>); 7] = [
+        ("kernel/dmesg_restrict", Some(1)),
+        ("kernel/kptr_restrict", Some(1)),
+        ("kernel/unprivileged_bpf_disabled", Some(1)),
+        ("kernel/perf_event_paranoid", Some(2)),
+        ("vm/unprivileged_userfaultfd", None),
+        ("kernel/io_uring_disabled", Some(1)),
+        ("dev/tty/legacy_tiocsti", None),
+    ];
+    let mut weak = false;
+    let sysctls: Vec<String> = checks
+        .iter()
+        .map(|(path, min)| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let value = std::fs::read_to_string(format!("/proc/sys/{path}"))
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok());
+            match value {
+                None => format!("{name}=n/a"),
+                Some(v) => {
+                    let ok = match min {
+                        Some(m) => v >= *m,
+                        None => v == 0,
+                    };
+                    weak |= !ok;
+                    format!("{name}={v}{}", if ok { "" } else { "!" })
+                }
+            }
+        })
+        .collect();
+    let mut lines = vec![
+        format!("Seccomp filter:    {filter}"),
+        format!("Nested userns:     {userns}"),
+        format!("Host sysctls:      {}", sysctls.join(" ")),
+    ];
+    if weak {
+        lines.push(
+            "                   (! = weaker than recommended; defense in depth for anything \
+             outside sc, the sandbox is covered by the seccomp filter)"
+                .into(),
+        );
+    }
+    lines
+}
+
+/// Resolves the kernel-surface hardening for this host. Fails closed when terminal injection is
+/// possible and cannot be filtered.
+#[cfg(target_os = "linux")]
+fn linux_hardening() -> Result<LinuxHardening> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WARNED_USERNS: AtomicBool = AtomicBool::new(false);
+
+    let disable_userns = bwrap_supports("--disable-userns");
+    if !disable_userns && !WARNED_USERNS.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[sandbox-claude] warning: installed bwrap lacks --disable-userns (needs ≥ 0.8); the \
+             sandbox can still create nested user namespaces. Upgrade bubblewrap."
+        );
+    }
+
+    let seccomp_filter = crate::sandbox::seccomp::sandbox_filter();
+    if seccomp_filter.is_some() && !bwrap_supports("--seccomp") {
+        anyhow::bail!("installed bwrap does not support --seccomp; upgrade bubblewrap");
+    }
+    if seccomp_filter.is_none() && kernel_allows_tiocsti() {
+        anyhow::bail!(
+            "refusing to start: this architecture has no TIOCSTI seccomp filter and the kernel \
+             allows terminal injection. Set `sysctl dev.tty.legacy_tiocsti=0` (Linux ≥ 6.2)."
+        );
+    }
+    Ok(LinuxHardening {
+        disable_userns,
+        seccomp_filter,
+    })
+}
+
+/// Upper bound for the descriptor walk used when `close_range(CLOSE_RANGE_CLOEXEC)` is unavailable
+/// (Linux < 5.11): the soft `RLIMIT_NOFILE`, capped so an unlimited limit stays cheap.
+#[cfg(target_os = "linux")]
+fn inherited_fd_scan_limit() -> libc::c_int {
+    const CAP: u64 = 1 << 20;
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let cur = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
+        rl.rlim_cur as u64
+    } else {
+        65_536
+    };
+    cur.clamp(1024, CAP) as libc::c_int
+}
+
+/// Marks every descriptor ≥ 3 close-on-exec. Called in the forked child before `exec(bwrap)`,
+/// so it only uses async-signal-safe syscalls.
+#[cfg(target_os = "linux")]
+fn mark_inherited_fds_cloexec(scan_limit: libc::c_int) -> std::io::Result<()> {
+    let first: libc::c_uint = 3;
+    let last: libc::c_uint = libc::c_uint::MAX;
+    // SAFETY: plain descriptor-flag syscalls; no memory is touched.
+    unsafe {
+        if libc::syscall(libc::SYS_close_range, first, last, libc::CLOSE_RANGE_CLOEXEC) == 0 {
+            return Ok(());
+        }
+        // ENOSYS (< 5.9) or EINVAL (5.9/5.10 without CLOSE_RANGE_CLOEXEC): walk the table.
+        for fd in 3..scan_limit {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0
+                && flags & libc::FD_CLOEXEC == 0
+                && libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Spawns `bwrap` from a `BwrapLaunchPlan`, materializing `ro_bind_data` entries as in-memory
 /// file descriptors passed via `--perms 0444 --ro-bind-data <fd> <dest>` and optionally entering
 /// a shared TUN holder's `userns + netns` via `setns()` inside `pre_exec`.
@@ -911,6 +1180,25 @@ pub fn spawn_bwrap_plan(
         owned_fds.push(fd);
     }
 
+    // Kernel-surface hardening applied to every launch mode:
+    // - `--disable-userns`: no nested user namespaces (closes off the kernel attack surface only
+    //   reachable with namespace capabilities: nf_tables, overlayfs mounts, …).
+    // - `--seccomp <fd>`: reject `TIOCSTI` / `TIOCLINUX` (keystroke injection into the shared host
+    //   terminal), the host keyring and kernel log (`keyctl` family, `syslog`), `bpf`,
+    //   `perf_event_open`, `userfaultfd` and io_uring; see `seccomp.rs`.
+    let hardening = linux_hardening()?;
+    if hardening.disable_userns {
+        // `--unshare-all` only *tries* a user namespace; `--disable-userns` needs it guaranteed.
+        argv.extend(["--unshare-user".into(), "--disable-userns".into()]);
+    }
+    if let Some(filter) = &hardening.seccomp_filter {
+        let fd = create_readable_data_fd(filter).context("failed to prepare seccomp filter")?;
+        let raw = fd.as_raw_fd();
+        argv.extend(["--seccomp".into(), raw.to_string()]);
+        raw_fds.push(raw);
+        owned_fds.push(fd);
+    }
+
     // Pass all bwrap mount/env options via `--args <fd>` (NUL-delimited memfd) so `/proc/1/cmdline`
     // inside the sandbox never leaks host mount paths, usernames, or spoofed mount options!
     // `bwrap` expects `[--] COMMAND [ARGS...]` (`post_args`) directly on argv after `--args <fd>`.
@@ -941,46 +1229,51 @@ pub fn spawn_bwrap_plan(
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
+    // `bwrap` does not close inherited descriptors, so every non-CLOEXEC fd this process holds
+    // (daemon/Gate sockets, log files, namespace handles, descriptors inherited from the user's
+    // terminal or IDE, …) would reach the sandboxed command. The child marks everything ≥ 3
+    // close-on-exec first and then re-enables only the descriptors bwrap itself must read.
+    let fd_scan_limit = inherited_fd_scan_limit();
+
     // SAFETY: Runs after `fork()` in a single-threaded child process.
     // All vectors and CStrings are pre-allocated; only async-signal-safe syscalls
-    // (`fcntl`, `open`, `setns`, `close`) are invoked here.
-    if !raw_fds.is_empty() || ns_paths.is_some() {
-        unsafe {
-            cmd.pre_exec(move || {
-                for &fd in &raw_fds {
-                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
+    // (`close_range`, `fcntl`, `open`, `setns`, `close`) are invoked here.
+    unsafe {
+        cmd.pre_exec(move || {
+            mark_inherited_fds_cloexec(fd_scan_limit)?;
+            for &fd in &raw_fds {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
                 }
-                if let Some((ref user_ns, ref net_ns)) = ns_paths {
-                    let ufd = libc::open(user_ns.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
-                    if ufd < 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    let nfd = libc::open(net_ns.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
-                    if nfd < 0 {
-                        let err = std::io::Error::last_os_error();
-                        libc::close(ufd);
-                        return Err(err);
-                    }
-                    if libc::setns(ufd, libc::CLONE_NEWUSER) != 0 {
-                        let err = std::io::Error::last_os_error();
-                        libc::close(ufd);
-                        libc::close(nfd);
-                        return Err(err);
-                    }
-                    if libc::setns(nfd, libc::CLONE_NEWNET) != 0 {
-                        let err = std::io::Error::last_os_error();
-                        libc::close(ufd);
-                        libc::close(nfd);
-                        return Err(err);
-                    }
+            }
+            if let Some((ref user_ns, ref net_ns)) = ns_paths {
+                let ufd = libc::open(user_ns.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                if ufd < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let nfd = libc::open(net_ns.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                if nfd < 0 {
+                    let err = std::io::Error::last_os_error();
+                    libc::close(ufd);
+                    return Err(err);
+                }
+                if libc::setns(ufd, libc::CLONE_NEWUSER) != 0 {
+                    let err = std::io::Error::last_os_error();
                     libc::close(ufd);
                     libc::close(nfd);
+                    return Err(err);
                 }
-                Ok(())
-            });
-        }
+                if libc::setns(nfd, libc::CLONE_NEWNET) != 0 {
+                    let err = std::io::Error::last_os_error();
+                    libc::close(ufd);
+                    libc::close(nfd);
+                    return Err(err);
+                }
+                libc::close(ufd);
+                libc::close(nfd);
+            }
+            Ok(())
+        });
     }
 
     let child = cmd.spawn().with_context(|| match shared_tun_holder_pid {
@@ -1002,7 +1295,7 @@ pub async fn run_bwrap_sandbox(spec: &SandboxSpec) -> Result<i32> {
         .and_then(std::fs::canonicalize)
         .context("failed to resolve current sandbox-claude executable path")?;
 
-    if spec.config.network.stack == SandboxNetStack::Tun && !spec.allow_host_loopback_login {
+    if spec.config.network.stack == SandboxNetStack::Tun {
         if let Some(holder_pid) = spec.shared_tun_holder_pid {
             return run_bwrap_joining_shared_tun(spec, holder_pid).await;
         }
@@ -1010,6 +1303,7 @@ pub async fn run_bwrap_sandbox(spec: &SandboxSpec) -> Result<i32> {
     }
 
     let plan = build_bwrap_plan(spec, &self_exe)?;
+    warn_mountinfo_exposure(spec, &plan);
     let mut child = spawn_bwrap_plan(&plan, None)?;
     let status = child.wait().await?;
     Ok(status.code().unwrap_or(1))
@@ -1038,6 +1332,7 @@ async fn run_bwrap_joining_shared_tun(spec: &SandboxSpec, holder_pid: u32) -> Re
     };
 
     let plan = build_bwrap_plan_for_tun(spec, &resolv_path, real_uid, real_gid)?;
+    warn_mountinfo_exposure(spec, &plan);
     let mut child = spawn_bwrap_plan(&plan, Some(holder_pid))?;
 
     let status = child.wait().await;
@@ -1066,6 +1361,7 @@ async fn run_bwrap_in_tun_netns(spec: &SandboxSpec, self_exe: &Path) -> Result<i
     let _ = std::fs::set_permissions(&resolv_path, std::fs::Permissions::from_mode(0o644));
 
     let plan = build_bwrap_plan_for_tun(spec, &resolv_path, real_uid, real_gid)?;
+    warn_mountinfo_exposure(spec, &plan);
     let args_file = spec.paths.run_dir.join(format!("bwrap-args-{}.json", pid));
     std::fs::write(&args_file, serde_json::to_string(&plan)?)
         .with_context(|| format!("failed to write bwrap args file {}", args_file.display()))?;
@@ -1176,7 +1472,6 @@ mod tests {
             proxy_token: Some("tok".into()),
             shared_tun_holder_pid: None,
             shared_resolv_conf: None,
-            allow_host_loopback_login: false,
             toolchains: vec![
                 ToolchainMount {
                     host_path: PathBuf::from("/home/realuser/.cargo/bin"),
@@ -1188,6 +1483,7 @@ mod tests {
                 },
             ],
             device_profile: profile,
+            workspace_guard: None,
         }
     }
 
@@ -1445,7 +1741,6 @@ mod tests {
             None,
             None,
             None,
-            false,
         )
         .unwrap();
         spec.device_profile = Some(profile.clone());
@@ -1544,7 +1839,6 @@ mod tests {
             None,
             None,
             None,
-            false,
         )
         .unwrap();
         spec.device_profile = Some(profile);
@@ -1783,6 +2077,375 @@ mod tests {
             "sandbox"
         );
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn live_bwrap_blocks_terminal_injection_and_nested_userns() {
+        if crate::claude_bin::which_in_path("bwrap").is_none()
+            || crate::claude_bin::which_in_path("python3").is_none()
+            || crate::sandbox::seccomp::sandbox_filter().is_none()
+        {
+            return;
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "sandbox-claude-live-hardening-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let ws = tmp_root.join("ws");
+        let sandbox_home = tmp_root.join("pools/default/home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(sandbox_home.join(".claude")).unwrap();
+
+        let mut spec = sample_spec(false);
+        spec.workspace = ws.clone();
+        spec.paths.sandbox_home = sandbox_home.clone();
+        spec.paths.data_root = tmp_root.join("data");
+        spec.toolchains.clear();
+        spec.config.sandbox.shell = "/bin/sh".into();
+        // TIOCSTI must fail with EPERM (seccomp) — not ENOTTY — whatever fd 0 is; TIOCGWINSZ must
+        // still reach the kernel. `unshare -U` must be refused (`--disable-userns`). The
+        // kernel-surface syscalls fail with the filter's errno; the arguments are chosen so the
+        // unfiltered kernel would answer differently (keyring id, EFAULT, buffer size, …).
+        let denied = crate::sandbox::seccomp::native_denied_syscalls();
+        let table: String = denied
+            .iter()
+            .map(|(name, nr, _)| {
+                let args = match *name {
+                    "keyctl" => "(0, -3, 0)",
+                    "syslog" => "(10, 0, 0)",
+                    "io_uring_setup" => "(1, 0)",
+                    _ => "(0, 0, 0)",
+                };
+                format!("(\"{name}\", {nr}, {args}),")
+            })
+            .collect();
+        let probe = format!(
+            "SYSCALLS = [{table}]\n{}",
+            r#"
+import ctypes, errno, fcntl, os, subprocess
+out = []
+for name, req in (("TIOCSTI", 0x5412), ("TIOCLINUX", 0x541c), ("TIOCGWINSZ", 0x5413)):
+    try:
+        fcntl.ioctl(0, req, b"\0" * 8)
+        out.append(f"{name}=ok")
+    except OSError as e:
+        out.append(f"{name}={errno.errorcode.get(e.errno, e.errno)}")
+rc = subprocess.call(["unshare", "-U", "true"], stderr=subprocess.DEVNULL)
+out.append("USERNS=" + ("allowed" if rc == 0 else "denied"))
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+for name, nr, args in SYSCALLS:
+    ctypes.set_errno(0)
+    r = libc.syscall(ctypes.c_long(nr), *[ctypes.c_long(a) for a in args])
+    e = ctypes.get_errno()
+    out.append(f"{name}=" + ("ok" if r >= 0 else errno.errorcode.get(e, str(e))))
+open(os.path.expanduser("~/out.txt"), "w").write("\n".join(out) + "\n")
+"#
+        );
+        spec.target = SandboxTarget::Shell {
+            args: vec!["-c".into(), format!("python3 -c '{}' < /dev/null", probe)],
+        };
+
+        let resolv = tmp_root.join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 10.200.0.1\n").unwrap();
+        let mut plan = build_bwrap_plan_for_tun(&spec, &resolv, 1001, 1001).unwrap();
+        plan.pre_args.retain(|a| a != "--share-net");
+        let uid = unsafe { libc::geteuid() }.to_string();
+        let gid = unsafe { libc::getegid() }.to_string();
+        for i in 0..plan.pre_args.len().saturating_sub(1) {
+            if plan.pre_args[i] == "--uid" {
+                plan.pre_args[i + 1] = uid.clone();
+            } else if plan.pre_args[i] == "--gid" {
+                plan.pre_args[i + 1] = gid.clone();
+            }
+        }
+
+        let mut child = spawn_bwrap_plan(&plan, None).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        let out = std::fs::read_to_string(sandbox_home.join("out.txt")).unwrap();
+        assert!(out.contains("TIOCSTI=EPERM"), "out:\n{}", out);
+        assert!(out.contains("TIOCLINUX=EPERM"), "out:\n{}", out);
+        assert!(!out.contains("TIOCGWINSZ=EPERM"), "out:\n{}", out);
+        if bwrap_supports("--disable-userns") {
+            assert!(out.contains("USERNS=denied"), "out:\n{}", out);
+        }
+        for (name, _, errno) in &denied {
+            let want = if *errno == 38 { "ENOSYS" } else { "EPERM" };
+            assert!(out.contains(&format!("{name}={want}\n")), "{name}; out:\n{out}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn live_bwrap_does_not_leak_host_descriptors() {
+        use std::os::fd::AsRawFd;
+        if crate::claude_bin::which_in_path("bwrap").is_none() {
+            return;
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "sandbox-claude-live-fd-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let ws = tmp_root.join("ws");
+        let sandbox_home = tmp_root.join("pools/default/home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(sandbox_home.join(".claude")).unwrap();
+        let secret = tmp_root.join("host-secret");
+        std::fs::write(&secret, "host-only").unwrap();
+
+        // A host descriptor without CLOEXEC, like one inherited from a terminal, IDE or daemon.
+        let file = std::fs::File::open(&secret).unwrap();
+        let leaked = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 100) };
+        assert!(leaked >= 100, "F_DUPFD failed");
+        assert_eq!(unsafe { libc::fcntl(leaked, libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+
+        let mut spec = sample_spec(false);
+        spec.workspace = ws.clone();
+        spec.paths.sandbox_home = sandbox_home.clone();
+        spec.paths.data_root = tmp_root.join("data");
+        spec.toolchains.clear();
+        spec.config.sandbox.shell = "/bin/sh".into();
+        spec.target = SandboxTarget::Shell {
+            args: vec![
+                "-c".into(),
+                format!(
+                    "if [ -e /proc/self/fd/{leaked} ]; then echo FD=leaked; else echo FD=closed; fi \
+                     > $HOME/out.txt"
+                ),
+            ],
+        };
+
+        let resolv = tmp_root.join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 10.200.0.1\n").unwrap();
+        let mut plan = build_bwrap_plan_for_tun(&spec, &resolv, 1001, 1001).unwrap();
+        plan.pre_args.retain(|a| a != "--share-net");
+        let uid = unsafe { libc::geteuid() }.to_string();
+        let gid = unsafe { libc::getegid() }.to_string();
+        for i in 0..plan.pre_args.len().saturating_sub(1) {
+            if plan.pre_args[i] == "--uid" {
+                plan.pre_args[i + 1] = uid.clone();
+            } else if plan.pre_args[i] == "--gid" {
+                plan.pre_args[i + 1] = gid.clone();
+            }
+        }
+
+        let mut child = spawn_bwrap_plan(&plan, None).unwrap();
+        let ok = child.wait().await.unwrap().success();
+        unsafe { libc::close(leaked) };
+        assert!(ok);
+        let out = std::fs::read_to_string(sandbox_home.join("out.txt")).unwrap();
+        assert!(out.contains("FD=closed"), "out:\n{out}");
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn live_bwrap_git_metadata_cannot_be_swapped_or_rewritten() {
+        if crate::claude_bin::which_in_path("bwrap").is_none() {
+            return;
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "sandbox-claude-live-git-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let ws = tmp_root.join("ws");
+        let sandbox_home = tmp_root.join("pools/default/home");
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::write(ws.join(".git/config"), "[core]\n").unwrap();
+        std::fs::create_dir_all(sandbox_home.join(".claude")).unwrap();
+
+        let mut spec = sample_spec(false);
+        spec.workspace = ws.clone();
+        spec.paths.sandbox_home = sandbox_home.clone();
+        spec.paths.data_root = tmp_root.join("data");
+        spec.toolchains.clear();
+        spec.config.sandbox.shell = "/bin/sh".into();
+        spec.config.filesystem.protect_git_hooks = true;
+        spec.target = SandboxTarget::Shell {
+            args: vec![
+                "-c".into(),
+                "o=$HOME/out.txt; \
+                 if echo evil >> .git/config 2>/dev/null; then echo CONFIG=written >> $o; else echo CONFIG=blocked >> $o; fi; \
+                 if touch .git/hooks/pre-commit 2>/dev/null; then echo HOOK=written >> $o; else echo HOOK=blocked >> $o; fi; \
+                 if mv .git .gitold 2>/dev/null; then echo RENAME=ok >> $o; else echo RENAME=blocked >> $o; fi; \
+                 if rm -rf .git 2>/dev/null && [ ! -e .git ]; then echo REMOVE=ok >> $o; else echo REMOVE=blocked >> $o; fi; \
+                 if echo x > .git/objects-probe 2>/dev/null; then echo GITDIR_WRITE=ok >> $o; fi"
+                    .into(),
+            ],
+        };
+
+        let resolv = tmp_root.join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 10.200.0.1\n").unwrap();
+        let mut plan = build_bwrap_plan_for_tun(&spec, &resolv, 1001, 1001).unwrap();
+        plan.pre_args.retain(|a| a != "--share-net");
+        let uid = unsafe { libc::geteuid() }.to_string();
+        let gid = unsafe { libc::getegid() }.to_string();
+        for i in 0..plan.pre_args.len().saturating_sub(1) {
+            if plan.pre_args[i] == "--uid" {
+                plan.pre_args[i + 1] = uid.clone();
+            } else if plan.pre_args[i] == "--gid" {
+                plan.pre_args[i + 1] = gid.clone();
+            }
+        }
+
+        let mut child = spawn_bwrap_plan(&plan, None).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        let out = std::fs::read_to_string(sandbox_home.join("out.txt")).unwrap();
+        for expect in [
+            "CONFIG=blocked",
+            "HOOK=blocked",
+            "RENAME=blocked",
+            "REMOVE=blocked",
+            // Normal Git operation (index, refs, objects) still writes inside `.git`.
+            "GITDIR_WRITE=ok",
+        ] {
+            assert!(out.contains(expect), "missing {expect}; out:\n{out}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(ws.join(".git/config")).unwrap(),
+            "[core]\n"
+        );
+        assert!(!ws.join(".gitold").exists());
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn live_bwrap_protects_submodule_and_worktree_git_dirs() {
+        if crate::claude_bin::which_in_path("bwrap").is_none() {
+            return;
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "sandbox-claude-live-gitmod-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let ws = tmp_root.join("ws");
+        let sandbox_home = tmp_root.join("pools/default/home");
+        let gitdir = |d: &Path| {
+            std::fs::create_dir_all(d.join("objects")).unwrap();
+            std::fs::create_dir_all(d.join("refs")).unwrap();
+            std::fs::write(d.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(d.join("config"), "[core]\n").unwrap();
+        };
+        // Top-level repository without a hooks directory, one submodule, one linked worktree.
+        gitdir(&ws.join(".git"));
+        gitdir(&ws.join(".git/modules/sub"));
+        std::fs::create_dir_all(ws.join(".git/modules/sub/hooks")).unwrap();
+        std::fs::create_dir_all(ws.join(".git/worktrees/wt")).unwrap();
+        std::fs::write(ws.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
+        std::fs::write(ws.join(".git/worktrees/wt/HEAD"), "ref: refs/heads/wt\n").unwrap();
+        std::fs::create_dir_all(sandbox_home.join(".claude")).unwrap();
+
+        let mut spec = sample_spec(false);
+        spec.workspace = ws.clone();
+        spec.paths.sandbox_home = sandbox_home.clone();
+        spec.paths.data_root = tmp_root.join("data");
+        spec.toolchains.clear();
+        spec.config.sandbox.shell = "/bin/sh".into();
+        spec.config.filesystem.protect_git_hooks = true;
+        spec.workspace_guard = Some(std::sync::Arc::new(
+            crate::sandbox::workspace_guard::prepare(&ws).unwrap(),
+        ));
+        spec.target = SandboxTarget::Shell {
+            args: vec![
+                "-c".into(),
+                "o=$HOME/out.txt; \
+                 t() { if eval \"$2\" 2>/dev/null; then echo \"$1=written\" >> $o; else echo \"$1=blocked\" >> $o; fi; }; \
+                 t HOOK 'touch .git/hooks/post-index-change'; \
+                 t MODCFG 'echo x >> .git/modules/sub/config'; \
+                 t MODHOOK 'touch .git/modules/sub/hooks/post-index-change'; \
+                 t MODSWAP 'mv .git/modules .git/m2'; \
+                 t MODDIRSWAP 'mv .git/modules/sub .git/modules/s2'; \
+                 t WTCOMMON 'echo /x > .git/worktrees/wt/commondir'; \
+                 t WTSWAP 'mv .git/worktrees .git/w2'; \
+                 t MODOBJ 'touch .git/modules/sub/objects/probe'"
+                    .into(),
+            ],
+        };
+
+        let resolv = tmp_root.join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 10.200.0.1\n").unwrap();
+        let mut plan = build_bwrap_plan_for_tun(&spec, &resolv, 1001, 1001).unwrap();
+        plan.pre_args.retain(|a| a != "--share-net");
+        let uid = unsafe { libc::geteuid() }.to_string();
+        let gid = unsafe { libc::getegid() }.to_string();
+        for i in 0..plan.pre_args.len().saturating_sub(1) {
+            if plan.pre_args[i] == "--uid" {
+                plan.pre_args[i + 1] = uid.clone();
+            } else if plan.pre_args[i] == "--gid" {
+                plan.pre_args[i + 1] = gid.clone();
+            }
+        }
+
+        let mut child = spawn_bwrap_plan(&plan, None).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        let out = std::fs::read_to_string(sandbox_home.join("out.txt")).unwrap();
+        for expect in [
+            "HOOK=blocked",
+            "MODCFG=blocked",
+            "MODHOOK=blocked",
+            "MODSWAP=blocked",
+            "MODDIRSWAP=blocked",
+            "WTCOMMON=blocked",
+            "WTSWAP=blocked",
+            // Fetching into a submodule still works.
+            "MODOBJ=written",
+        ] {
+            assert!(out.contains(expect), "missing {expect}; out:\n{out}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(ws.join(".git/modules/sub/config")).unwrap(),
+            "[core]\n"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn exposed_bind_sources_flags_home_and_username_paths_only() {
+        let plan = BwrapLaunchPlan {
+            pre_args: [
+                "--ro-bind", "/usr", "/usr",
+                "--bind", "/home/alice/proj", "/workspace/proj",
+                "--ro-bind", "/@home/alice/x", "/x",
+                "--ro-bind", "/srv/sc/pools/default/home", "/home/u",
+                "--tmpfs", "/home/alice",
+                "--bind", "/home/alice/proj", "/again",
+                "--setenv", "HOME", "/home/alice",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            ro_bind_data: Vec::new(),
+            post_args: Vec::new(),
+        };
+        let exposed = exposed_bind_sources(&plan, Path::new("/home/alice"), Some("alice"));
+        let hosts: Vec<&str> = exposed.iter().map(|e| e.host_path.as_str()).collect();
+        assert_eq!(hosts, vec!["/home/alice/proj", "/@home/alice/x"]);
+    }
+
+    #[test]
+    fn exposed_bind_sources_judges_symlinked_sources_by_their_target() {
+        let root = std::env::temp_dir().join(format!("sc-mi-{}", std::process::id()));
+        let fake_home = root.join("home/alice");
+        let neutral = root.join("srv/work/proj");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        std::fs::create_dir_all(&neutral).unwrap();
+        let link = fake_home.join("proj");
+        std::os::unix::fs::symlink(&neutral, &link).unwrap();
+        let home_canon = std::fs::canonicalize(&fake_home).unwrap();
+        let plan = BwrapLaunchPlan {
+            pre_args: vec![
+                "--bind".into(),
+                link.to_string_lossy().into_owned(),
+                "/workspace/proj".into(),
+            ],
+            ro_bind_data: Vec::new(),
+            post_args: Vec::new(),
+        };
+        assert!(exposed_bind_sources(&plan, &home_canon, Some("alice")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
