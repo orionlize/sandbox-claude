@@ -1,13 +1,15 @@
 pub mod linux;
 pub mod macos;
+pub mod macos_vm;
 
 use crate::claude_bin::{ResolvedClaude, ToolchainMount, discover_user_toolchains};
-use crate::config::Config;
+use crate::config::{Config, MacOsBackend, MountConfig, MountMode};
 use crate::device_identity::{DeviceProfile, load_or_create_profile};
 use crate::paths::GatePaths;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -27,6 +29,44 @@ pub struct ResolvedToolchainMount {
     pub guest_path: PathBuf,
     pub add_to_path: bool,
     pub env_hint: Option<(&'static str, String)>,
+}
+
+/// A single `[[filesystem.mounts]]` entry resolved to concrete host and guest paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMount {
+    pub host_path: PathBuf,
+    pub guest_path: PathBuf,
+    pub mode: MountMode,
+}
+
+/// The host `$PATH` translated into the sandbox.
+#[derive(Debug, Clone, Default)]
+pub struct HostPathPlan {
+    /// Extra read-only mounts (host → guest) needed by host `PATH` entries that no toolchain
+    /// mount covers yet.
+    pub mounts: Vec<ResolvedToolchainMount>,
+    /// Final guest `PATH` entries: host order first, de-duplicated.
+    pub entries: Vec<String>,
+}
+
+/// Guest path for a host-home-relative toolchain directory: `/var/local/toolchains/<rel>` with
+/// leading dots stripped from every component, so neither the host username nor dotfile names
+/// leak into `PATH` or mount paths.
+fn toolchain_guest_path(rel: &Path) -> PathBuf {
+    let mut guest = PathBuf::from("/var/local/toolchains");
+    for comp in rel.components() {
+        let seg = comp.as_os_str().to_string_lossy();
+        let cleaned = seg.trim_start_matches('.');
+        guest.push(if cleaned.is_empty() { "dot" } else { cleaned });
+    }
+    guest
+}
+
+fn push_unique(entries: &mut Vec<String>, path: PathBuf) {
+    let s = path.to_string_lossy().into_owned();
+    if !entries.iter().any(|e| e == &s) {
+        entries.push(s);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +112,9 @@ impl SandboxSpec {
                 workspace.display()
             )
         })?;
+        // Defense in depth: every launch path validates the sandbox locale/timezone names before
+        // they reach `bwrap --setenv`, a bind mount, or a guest provisioning script.
+        config.validate_sandbox_locale_timezone()?;
         let host_home = dirs::home_dir()
             .and_then(|h| std::fs::canonicalize(&h).ok().or(Some(h)))
             .context("unable to determine host home directory")?;
@@ -82,7 +125,9 @@ impl SandboxSpec {
             Vec::new()
         };
 
-        let device_profile = if cfg!(target_os = "linux") && config.privacy.enabled {
+        let device_profile = if (cfg!(target_os = "linux") && config.privacy.enabled)
+            || (cfg!(target_os = "macos") && config.macos.backend == MacOsBackend::Microvm)
+        {
             Some(load_or_create_profile(&paths.sandbox_home)?)
         } else {
             None
@@ -105,6 +150,19 @@ impl SandboxSpec {
         })
     }
 
+    /// Resolves `[filesystem.mounts]` for a sandbox whose guest `$HOME` is `guest_home`.
+    ///
+    /// Fails fast on malformed entries (relative paths, `..`, protected guest paths) and
+    /// skips entries whose host path does not exist (with a warning on stderr).
+    pub fn resolve_mounts(&self, guest_home: &Path) -> Result<Vec<ResolvedMount>> {
+        resolve_mounts_for(
+            &self.config.filesystem.mounts,
+            &self.host_home,
+            guest_home,
+            &self.paths.data_root,
+        )
+    }
+
     /// Resolves host toolchain directories to guest paths.
     /// When `remap_paths` is true, any toolchain under `host_home` or `/run/user/` is mounted under
     /// `/var/local/toolchains/...` so the real host username/UID never leaks into `PATH` or mount paths.
@@ -122,13 +180,7 @@ impl SandboxSpec {
             }
 
             let (guest_path, env_hint) = if let Ok(rel) = tc.host_path.strip_prefix(&self.host_home) {
-                let mut guest = PathBuf::from("/var/local/toolchains");
-                for comp in rel.components() {
-                    let seg = comp.as_os_str().to_string_lossy();
-                    let cleaned = seg.trim_start_matches('.');
-                    let part = if cleaned.is_empty() { "dot" } else { cleaned };
-                    guest.push(part);
-                }
+                let guest = toolchain_guest_path(rel);
                 let rel_str = rel.to_string_lossy();
                 let guest_str = guest.to_string_lossy().into_owned();
                 let hint = if rel_str == ".rustup" {
@@ -169,6 +221,127 @@ impl SandboxSpec {
         out
     }
 
+    /// Translates the host `$PATH` into the sandbox (see [`Self::map_host_path`]).
+    pub fn resolve_host_path(
+        &self,
+        resolved_toolchains: &[ResolvedToolchainMount],
+        guest_home: &Path,
+        visible_roots: &[&str],
+        remap_paths: bool,
+    ) -> HostPathPlan {
+        let host_path = env::var("PATH").unwrap_or_default();
+        self.map_host_path(
+            &host_path,
+            resolved_toolchains,
+            guest_home,
+            visible_roots,
+            remap_paths,
+        )
+    }
+
+    /// Maps every host `$PATH` entry into the sandbox, preserving host order.
+    ///
+    /// - An entry already exposed by a toolchain mount reuses that mount's guest path.
+    /// - An entry under the host home or `/run/user` gets its own read-only mount (remapped under
+    ///   `/var/local/toolchains/...` when `remap_paths` is set, so the host username never leaks).
+    /// - An entry under a root the backend exposes (`visible_roots`) is kept verbatim.
+    /// - Anything else is unreachable inside the sandbox and therefore dropped.
+    ///
+    /// The result is completed with toolchain `PATH` entries, the writable sandbox-home bin dirs
+    /// (so whatever gets installed inside the sandbox is callable) and the base system dirs.
+    pub fn map_host_path(
+        &self,
+        host_path: &str,
+        resolved_toolchains: &[ResolvedToolchainMount],
+        guest_home: &Path,
+        visible_roots: &[&str],
+        remap_paths: bool,
+    ) -> HostPathPlan {
+        let mut plan = HostPathPlan::default();
+
+        for raw in host_path.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+            let raw_path = Path::new(raw);
+            if !raw_path.is_absolute() {
+                continue;
+            }
+            let Some(canon) = fs::canonicalize(raw_path).ok() else {
+                continue;
+            };
+            if !canon.is_dir() {
+                continue;
+            }
+
+            // 1. Already exposed by a toolchain mount: reuse its guest path (longest match wins).
+            if let Some(mount) = resolved_toolchains
+                .iter()
+                .filter(|m| canon.starts_with(&m.host_path))
+                .max_by_key(|m| m.host_path.components().count())
+            {
+                // `join("")` would append a trailing separator, so handle the mount root itself.
+                let guest = match canon.strip_prefix(&mount.host_path) {
+                    Ok(rel) if !rel.as_os_str().is_empty() => mount.guest_path.join(rel),
+                    _ => mount.guest_path.clone(),
+                };
+                push_unique(&mut plan.entries, guest);
+                continue;
+            }
+
+            // 2. Under the host home / runtime dir: expose it read-only.
+            let raw_rel = raw_path.strip_prefix(&self.host_home).ok();
+            let canon_rel = canon.strip_prefix(&self.host_home).ok();
+            let under_run_user =
+                raw_path.starts_with("/run/user") || canon.starts_with("/run/user");
+            if raw_rel.is_some() || canon_rel.is_some() || under_run_user {
+                if !self.config.filesystem.auto_mount_toolchains {
+                    continue;
+                }
+                let guest_path = if !remap_paths {
+                    raw_path.to_path_buf()
+                } else if let Some(rel) = raw_rel.or(canon_rel) {
+                    toolchain_guest_path(rel)
+                } else {
+                    let leaf = canon
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("shim")
+                        .to_string();
+                    let idx = resolved_toolchains.len() + plan.mounts.len();
+                    PathBuf::from(format!("/var/local/toolchains/runtime-{}-{}", idx, leaf))
+                };
+                plan.mounts.push(ResolvedToolchainMount {
+                    host_path: canon,
+                    guest_path: guest_path.clone(),
+                    add_to_path: false,
+                    env_hint: None,
+                });
+                push_unique(&mut plan.entries, guest_path);
+                continue;
+            }
+
+            // 3. Plain system directory the backend already exposes: keep it verbatim.
+            let visible = |p: &Path| visible_roots.iter().any(|root| p.starts_with(root));
+            if visible(raw_path) && visible(&canon) {
+                push_unique(&mut plan.entries, PathBuf::from(raw));
+            }
+            // Otherwise the entry does not exist inside the sandbox (e.g. `/etc/...` behind a
+            // synthetic `/etc`): drop it instead of leaving a dangling PATH entry.
+        }
+
+        // Toolchains that are not on the host PATH keep their historical PATH entry.
+        for tc in resolved_toolchains.iter().filter(|tc| tc.add_to_path) {
+            push_unique(&mut plan.entries, tc.guest_path.clone());
+        }
+        // Writable sandbox-home bin dirs: whatever is installed inside the sandbox is callable.
+        for rel in [".local/bin", ".cargo/bin", ".bun/bin", ".cache/go/bin", "bin"] {
+            push_unique(&mut plan.entries, guest_home.join(rel));
+        }
+        // Base system dirs, so even a minimal host PATH resolves the system.
+        for sys in ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            push_unique(&mut plan.entries, PathBuf::from(sys));
+        }
+        plan
+    }
+
     /// Builds a scrubbed environment map containing ONLY safe terminal/locale vars,
     /// sandboxed HOME/CLAUDE_CONFIG_DIR/XDG caches, and explicit config passthrough vars.
     pub fn build_sanitized_env(
@@ -192,26 +365,12 @@ impl SandboxSpec {
         envs.entry("TERM".to_string())
             .or_insert_with(|| "xterm-256color".to_string());
 
-        // Timezone: override with privacy.timezone when configured, otherwise inherit host TZ
-        if privacy_active && !privacy.timezone.trim().is_empty() {
-            envs.insert("TZ".to_string(), privacy.timezone.trim().to_string());
-        } else if let Ok(val) = env::var("TZ") {
-            envs.insert("TZ".to_string(), val);
-        }
-
-        // Locale: override with privacy.locale when configured, otherwise inherit host locale vars
-        if privacy_active && !privacy.locale.trim().is_empty() {
-            let loc = privacy.locale.trim().to_string();
-            envs.insert("LANG".to_string(), loc.clone());
-            envs.insert("LC_ALL".to_string(), loc.clone());
-            envs.insert("LC_CTYPE".to_string(), loc);
-        } else {
-            for key in ["LANG", "LC_ALL", "LC_CTYPE"] {
-                if let Ok(val) = env::var(key) {
-                    envs.insert(key.to_string(), val);
-                }
-            }
-        }
+        // Sandbox language/timezone: `[sandbox] locale|timezone` wins on every backend and
+        // regardless of `[privacy] enabled`; an empty value inherits
+        // the host. Applied after the passthrough step so a passthrough var can never silently
+        // override the configured value.
+        let sandbox_timezone = self.config.effective_sandbox_timezone_for_backend();
+        let sandbox_locale = self.config.effective_sandbox_locale_for_backend();
 
         // 2. Clean PATH (discovered read-only user toolchains at guest paths + system dirs)
         let mut path_entries: Vec<String> = Vec::new();
@@ -248,6 +407,37 @@ impl SandboxSpec {
             }
         }
 
+        // 3b. Language & timezone (always wins over passthrough; empty = inherit host)
+        if !sandbox_timezone.is_empty() {
+            if host_timezone_available(&sandbox_timezone) == Some(false) {
+                eprintln!(
+                    "[sandbox-claude] warning: sandbox timezone `{}` was not found in the host zoneinfo database; only `TZ` is set and `/etc/localtime` keeps the host zone",
+                    sandbox_timezone
+                );
+            }
+            envs.insert("TZ".to_string(), sandbox_timezone);
+        } else if let Ok(val) = env::var("TZ") {
+            envs.insert("TZ".to_string(), val);
+        }
+
+        if !sandbox_locale.is_empty() {
+            if host_locale_available(&sandbox_locale) == Some(false) {
+                eprintln!(
+                    "[sandbox-claude] warning: sandbox locale `{}` is not available on the host; programs inside the sandbox will fall back to `C`/`POSIX` (on Linux generate it with `locale-gen {}`; on macOS pick a name from `locale -a`)",
+                    sandbox_locale, sandbox_locale
+                );
+            }
+            envs.insert("LANG".to_string(), sandbox_locale.clone());
+            envs.insert("LC_ALL".to_string(), sandbox_locale.clone());
+            envs.insert("LC_CTYPE".to_string(), sandbox_locale);
+        } else {
+            for key in HOST_LOCALE_VARS {
+                if let Ok(val) = env::var(key) {
+                    envs.insert(key.to_string(), val);
+                }
+            }
+        }
+
         // 4. Mandatory isolation overrides (ALWAYS overwrite anything above)
         let home_str = sandbox_home_in_guest.to_string_lossy().into_owned();
         let claude_dir = sandbox_home_in_guest
@@ -266,6 +456,10 @@ impl SandboxSpec {
             .join(".local/share")
             .to_string_lossy()
             .into_owned();
+        let state_dir = sandbox_home_in_guest
+            .join(".local/state")
+            .to_string_lossy()
+            .into_owned();
         let tmp_dir = sandbox_home_in_guest
             .join("tmp")
             .to_string_lossy()
@@ -279,6 +473,7 @@ impl SandboxSpec {
         envs.insert("XDG_CACHE_HOME".to_string(), cache_dir.clone());
         envs.insert("XDG_CONFIG_HOME".to_string(), config_dir);
         envs.insert("XDG_DATA_HOME".to_string(), data_dir);
+        envs.insert("XDG_STATE_HOME".to_string(), state_dir);
         envs.insert("TMPDIR".to_string(), tmp_dir);
 
         // Redirect language package caches into sandbox home (never touching host home)
@@ -320,6 +515,920 @@ impl SandboxSpec {
     }
 }
 
+/// Locale environment variables inherited from the host when the sandbox locale is not fixed.
+const HOST_LOCALE_VARS: &[&str] = &[
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_COLLATE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LC_ADDRESS",
+    "LC_IDENTIFICATION",
+    "LC_MEASUREMENT",
+    "LC_NAME",
+    "LC_PAPER",
+    "LC_TELEPHONE",
+];
+
+/// Host timezone databases, in lookup order (Linux + macOS).
+const ZONEINFO_ROOTS: &[&str] = &[
+    "/usr/share/zoneinfo",
+    "/var/db/timezone/zoneinfo",
+    "/usr/share/lib/zoneinfo",
+];
+
+/// Normalizes a locale name for comparison: `zh_CN.UTF-8` and `zh_CN.utf8` are the same locale.
+fn locale_key(locale: &str) -> String {
+    locale.trim().to_ascii_lowercase().replace('-', "")
+}
+
+/// Best-effort check whether the host provides `locale` (via `locale -a`).
+///
+/// Returns `None` when it cannot be determined (no `locale` binary, unsupported host, ...), so
+/// callers must treat `None` as "no opinion" instead of "missing".
+pub fn host_locale_available(locale: &str) -> Option<bool> {
+    let wanted = locale_key(locale);
+    if wanted.is_empty() {
+        return None;
+    }
+    // `C` / `POSIX` exist in every libc, and `C.UTF-8` is built into glibc >= 2.35 while other
+    // libcs (notably macOS) silently fall back to `C` — never report them as missing.
+    if matches!(wanted.as_str(), "c" | "posix" | "c.utf8") {
+        return Some(true);
+    }
+    let out = std::process::Command::new("locale").arg("-a").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let list = String::from_utf8_lossy(&out.stdout);
+    Some(list.lines().any(|line| locale_key(line) == wanted))
+}
+
+/// Resolves the host zoneinfo file backing an IANA timezone name (`Asia/Shanghai`, `UTC`, ...).
+///
+/// Returns `None` for malformed names (`..`, absolute paths) and for zones the host does not ship.
+pub fn host_zoneinfo_file(timezone: &str) -> Option<PathBuf> {
+    let tz = timezone.trim();
+    if tz.is_empty() || tz.contains("..") || tz.starts_with('/') {
+        return None;
+    }
+    ZONEINFO_ROOTS
+        .iter()
+        .map(Path::new)
+        .filter(|root| root.is_dir())
+        .find_map(|root| {
+            let candidate = root.join(tz);
+            candidate.is_file().then_some(candidate)
+        })
+}
+
+/// Best-effort check whether the host zoneinfo database contains `timezone`; `None` when no
+/// zoneinfo database was found at all.
+pub fn host_timezone_available(timezone: &str) -> Option<bool> {
+    if timezone.trim().is_empty() {
+        return None;
+    }
+    if !ZONEINFO_ROOTS.iter().any(|root| Path::new(root).is_dir()) {
+        return None;
+    }
+    Some(host_zoneinfo_file(timezone).is_some())
+}
+
+/// Read-only roots the sandbox exposes to the guest. A shell outside these roots does not exist
+/// inside the sandbox, so it must never be used as the guest shell.
+pub const SANDBOX_VISIBLE_ROOTS: &[&str] = &[
+    "/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/opt", "/System", "/usr/local",
+];
+
+/// Returns the host user's login shell as recorded in the passwd database (e.g. `/usr/bin/fish`),
+/// falling back to `$SHELL` and finally `/bin/sh`.
+pub fn host_login_shell() -> String {
+    if let Some(shell) = passwd_login_shell() {
+        return shell;
+    }
+    if let Ok(shell) = env::var("SHELL") {
+        let trimmed = shell.trim();
+        if trimmed.starts_with('/') {
+            return trimmed.to_string();
+        }
+    }
+    "/bin/sh".to_string()
+}
+
+/// Looks up the login shell of the current user in `/etc/passwd`.
+fn passwd_login_shell() -> Option<String> {
+    let uid = current_uid();
+    let passwd = fs::read_to_string("/etc/passwd").ok()?;
+    for line in passwd.lines() {
+        let mut fields = line.split(':');
+        let (_name, _pass, uid_field, _gid, _gecos, _home, shell) = match (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) {
+            (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f), Some(g)) => (a, b, c, d, e, f, g),
+            _ => continue,
+        };
+        if uid_field.parse::<u32>().ok() != Some(uid) {
+            continue;
+        }
+        let shell = shell.trim();
+        if shell.is_empty() || shell.ends_with("nologin") || shell.ends_with("/false") {
+            return None;
+        }
+        return Some(shell.to_string());
+    }
+    None
+}
+
+fn current_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` is always safe to call and has no preconditions.
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+/// Returns the canonicalized path of a shell that the sandbox can actually reach, or `None` when
+/// the candidate is missing, not executable, or lives outside the exposed system roots.
+fn usable_guest_shell_in(candidate: &str, visible_roots: &[&str]) -> Option<String> {
+    let trimmed = candidate.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !canonical.is_file() {
+        return None;
+    }
+    if !visible_roots
+        .iter()
+        .any(|root| canonical.starts_with(root))
+    {
+        return None;
+    }
+    Some(canonical.to_string_lossy().into_owned())
+}
+
+/// Resolves the system shell every sandbox session runs under: `sc shell` starts it directly and
+/// a Claude Code session starts `claude` through it (see [`login_shell_claude_argv`]).
+///
+/// `"auto"` prefers the host user's login shell so the sandbox session feels native; anything
+/// else is treated as an explicit absolute path. Whenever the preferred shell cannot be reached
+/// from inside the sandbox, the resolution degrades to `/bin/bash` and then `/bin/sh` instead of
+/// failing the whole session.
+///
+/// `visible_roots` lets a backend narrow the reachable roots: Linux omits `/opt` while the host OS
+/// identity is masked, so a login shell living there must never be picked.
+pub fn resolve_system_shell(preference: &str, visible_roots: &[&str]) -> String {
+    let pref = preference.trim();
+    if !pref.is_empty() && !pref.eq_ignore_ascii_case("auto") {
+        if let Some(shell) = usable_guest_shell_in(pref, visible_roots) {
+            return shell;
+        }
+    }
+    if let Some(shell) = usable_guest_shell_in(&host_login_shell(), visible_roots) {
+        return shell;
+    }
+    for fallback in ["/bin/bash", "/bin/sh"] {
+        if let Some(shell) = usable_guest_shell_in(fallback, visible_roots) {
+            return shell;
+        }
+    }
+    "/bin/sh".to_string()
+}
+
+/// [`resolve_system_shell`] against every root a sandbox may expose.
+pub fn resolve_interactive_shell(preference: &str) -> String {
+    resolve_system_shell(preference, SANDBOX_VISIBLE_ROOTS)
+}
+
+/// Quotes `s` as a single shell word. POSIX single-quote escaping, which `fish` accepts as well.
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Builds the argv that starts `claude` through the session's system shell as a login shell:
+/// `<shell> -l -c "exec '<claude>' '<arg>' …"`.
+///
+/// The login shell loads the user's shell profile first (`fish`, `zsh`, `bash`, …), then `exec`
+/// replaces it with `claude`, so the TTY, signal handling and exit code all belong to `claude`.
+/// `claude` is referenced by absolute path because a login profile may rewrite `PATH`.
+pub fn login_shell_claude_argv(shell: &str, claude_bin: &str, args: &[String]) -> Vec<String> {
+    let mut script = format!("exec {}", shell_quote(claude_bin));
+    for arg in args {
+        script.push(' ');
+        script.push_str(&shell_quote(arg));
+    }
+    vec![
+        shell.to_string(),
+        "-l".to_string(),
+        "-c".to_string(),
+        script,
+    ]
+}
+
+/// Expands `$VAR` / `${VAR}` references in a host mount path using the host environment.
+/// Unknown variables abort the launch instead of silently producing a bogus path.
+fn expand_env_vars(raw: &str) -> Result<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find('$') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let (name, consumed) = if let Some(stripped) = after.strip_prefix('{') {
+            match stripped.find('}') {
+                Some(end) => (&stripped[..end], end + 2),
+                None => bail!("unterminated `${{` in path `{}`", raw),
+            }
+        } else {
+            let end = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(after.len());
+            (&after[..end], end + 1)
+        };
+        if name.is_empty() {
+            bail!("empty environment variable reference in path `{}`", raw);
+        }
+        let value = env::var(name).with_context(|| {
+            format!("unknown environment variable `${}` in path `{}`", name, raw)
+        })?;
+        out.push_str(&value);
+        rest = &after[consumed..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Expands a configured `host` mount path: `$VAR` / `${VAR}` first, then a leading `~` / `~/`.
+pub fn expand_host_mount_path(raw: &str, host_home: &Path) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("`host` must not be empty");
+    }
+    let expanded = expand_env_vars(trimmed)?;
+    let path = if expanded == "~" {
+        host_home.to_path_buf()
+    } else if let Some(rest) = expanded.strip_prefix("~/") {
+        host_home.join(rest)
+    } else {
+        PathBuf::from(&expanded)
+    };
+    if !path.is_absolute() {
+        bail!(
+            "`host` must be an absolute path or start with `~/` (got `{}`)",
+            raw
+        );
+    }
+    Ok(path)
+}
+
+/// Resolves a configured `guest` mount path. An empty value means "same path as the host";
+/// `~` / `~/` always refer to the *sandbox* home, never the host home.
+fn resolve_guest_mount_path(raw: &str, host_path: &Path, guest_home: &Path) -> Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(host_path.to_path_buf());
+    }
+    let path = if trimmed == "~" {
+        guest_home.to_path_buf()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        guest_home.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if !path.is_absolute() {
+        bail!(
+            "`guest` must be an absolute path or start with `~/` (got `{}`)",
+            raw
+        );
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("`guest` must not contain `..` components (got `{}`)", raw);
+    }
+    Ok(path)
+}
+
+/// Guest paths a user mount may never shadow: they either carry the sandbox's own isolation
+/// guarantees or are required by the sandbox runtime itself.
+const PROTECTED_GUEST_PATHS: &[&str] = &[
+    "/",
+    "/bin",
+    "/sbin",
+    "/usr",
+    "/lib",
+    "/lib32",
+    "/lib64",
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run",
+    "/tmp",
+    "/var",
+    "/home",
+    "/workspace",
+    // sandbox-claude internals (see `sandbox::linux`)
+    "/run/sandbox-claude",
+    "/run/sandbox-claude/gate",
+    "/run/sandbox-claude/claude",
+    "/run/sandbox-claude/proxy.sock",
+    "/run/bin",
+    "/run/bin/relay",
+    "/run/bin/claude",
+    "/run/proxy.sock",
+];
+
+fn protected_guest_path_reason(guest: &Path, guest_home: &Path) -> Option<&'static str> {
+    let s = guest.to_string_lossy();
+    if PROTECTED_GUEST_PATHS.iter().any(|p| *p == s) {
+        return Some("it is required by the sandbox runtime");
+    }
+    if guest == guest_home {
+        return Some("it would shadow the isolated sandbox home");
+    }
+    if guest == guest_home.join(".claude") {
+        return Some("it would shadow the isolated Claude account state");
+    }
+    None
+}
+
+/// Warns (on stderr) when a mount would expose isolation-critical host state. Mounts stay generic
+/// and are never blocked here — the warning makes the exposure explicit.
+fn warn_on_risky_mount_source(host: &Path, host_home: &Path, data_root: &Path, label: &str) {
+    let canon = fs::canonicalize(host).unwrap_or_else(|_| host.to_path_buf());
+    let canon_of = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+
+    let data = canon_of(data_root);
+    if canon == data || data.starts_with(&canon) || canon.starts_with(&data) {
+        eprintln!(
+            "[sandbox-claude] warning: {label} mounts `{}`, which exposes sandbox-claude's own data root (`{}`: isolated Claude accounts, proxy state) inside the sandbox",
+            host.display(),
+            data_root.display()
+        );
+    }
+
+    let host_claude = canon_of(&host_home.join(".claude"));
+    if canon == host_claude || host_claude.starts_with(&canon) {
+        eprintln!(
+            "[sandbox-claude] warning: {label} mounts `{}`, which exposes the host `~/.claude` login state inside the sandbox",
+            host.display()
+        );
+    }
+
+    let home = canon_of(host_home);
+    if canon == home || home.starts_with(&canon) {
+        eprintln!(
+            "[sandbox-claude] warning: {label} mounts `{}`, which exposes the entire host home directory (SSH keys, cloud credentials, ...) inside the sandbox",
+            host.display()
+        );
+    }
+}
+
+/// Resolves `[filesystem.mounts]` entries into concrete host/guest path pairs.
+///
+/// - `enabled = false` entries are skipped silently.
+/// - Malformed entries (relative paths, `..`, unknown env vars, protected guest paths) abort the
+///   launch with a clear error instead of being silently ignored.
+/// - Entries whose host path does not exist are skipped with a warning.
+pub fn resolve_mounts_for(
+    mounts: &[MountConfig],
+    host_home: &Path,
+    guest_home: &Path,
+    data_root: &Path,
+) -> Result<Vec<ResolvedMount>> {
+    let mut out: Vec<ResolvedMount> = Vec::new();
+
+    for (idx, m) in mounts.iter().enumerate() {
+        let label = format!("[[filesystem.mounts]] entry #{}", idx + 1);
+        if !m.enabled {
+            continue;
+        }
+
+        let host_path = expand_host_mount_path(&m.host, host_home)
+            .with_context(|| format!("invalid `host` in {label}"))?;
+        let guest_path = resolve_guest_mount_path(&m.guest, &host_path, guest_home)
+            .with_context(|| format!("invalid `guest` in {label}"))?;
+
+        if let Some(reason) = protected_guest_path_reason(&guest_path, guest_home) {
+            bail!(
+                "{label}: refusing to mount onto guest path `{}` ({reason})",
+                guest_path.display()
+            );
+        }
+
+        if !host_path.exists() {
+            eprintln!(
+                "[sandbox-claude] warning: {label}: host path `{}` does not exist; skipping this mount",
+                host_path.display()
+            );
+            continue;
+        }
+
+        warn_on_risky_mount_source(&host_path, host_home, data_root, &label);
+
+        if let Some(prev) = out.iter().find(|r| r.guest_path == guest_path) {
+            eprintln!(
+                "[sandbox-claude] warning: {label}: guest path `{}` is already mounted from `{}`; the later entry wins",
+                guest_path.display(),
+                prev.host_path.display()
+            );
+            out.retain(|r| r.guest_path != guest_path);
+        }
+
+        out.push(ResolvedMount {
+            host_path,
+            guest_path,
+            mode: m.mode,
+        });
+    }
+
+    Ok(out)
+}
+
+/// Rejects a mount that would shadow a guest path the sandbox itself relies on (e.g. the guest
+/// workspace), which `resolve_mounts_for` cannot know about on its own.
+pub fn reject_shadowed_guest_path(
+    mounts: &[ResolvedMount],
+    protected: &Path,
+    what: &str,
+) -> Result<()> {
+    if let Some(m) = mounts.iter().find(|m| m.guest_path == protected) {
+        bail!(
+            "[[filesystem.mounts]]: refusing to mount `{}` onto guest path `{}` (it is {what})",
+            m.host_path.display(),
+            protected.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn env_spec(locale: Option<&str>, timezone: Option<&str>, privacy_enabled: bool) -> SandboxSpec {
+        let mut config = Config::default();
+        config.privacy.enabled = privacy_enabled;
+        config.sandbox.locale = locale.map(str::to_string);
+        config.sandbox.timezone = timezone.map(str::to_string);
+        SandboxSpec {
+            workspace: PathBuf::from("/home/alice/projects/demo"),
+            host_home: PathBuf::from("/home/alice"),
+            paths: GatePaths {
+                data_root: PathBuf::from("/home/alice/.local/share/sandbox-claude"),
+                sandbox_home: PathBuf::from(
+                    "/home/alice/.local/share/sandbox-claude/pools/default/home",
+                ),
+                claude_config_dir: PathBuf::from(
+                    "/home/alice/.local/share/sandbox-claude/pools/default/home/.claude",
+                ),
+                run_dir: PathBuf::from("/home/alice/.local/share/sandbox-claude/run"),
+                logs_dir: PathBuf::from("/home/alice/.local/share/sandbox-claude/logs"),
+                shared_claude: true,
+                scope_label: "shared:default".into(),
+            },
+            target: SandboxTarget::Shell { args: vec![] },
+            config,
+            proxy_unix_sock: None,
+            proxy_tcp_port: None,
+            proxy_token: None,
+            shared_tun_holder_pid: None,
+            shared_resolv_conf: None,
+            allow_host_loopback_login: false,
+            toolchains: vec![],
+            device_profile: None,
+        }
+    }
+
+    fn build_env(spec: &SandboxSpec, apply_linux_privacy: bool) -> BTreeMap<String, String> {
+        spec.build_sanitized_env(
+            Path::new("/home/sandbox"),
+            "sandbox",
+            "/bin/bash",
+            &[],
+            apply_linux_privacy,
+        )
+    }
+
+    #[test]
+    fn configured_locale_and_timezone_apply_on_every_backend() {
+        for (privacy_enabled, apply_linux_privacy) in [(true, true), (false, true), (false, false)] {
+            let spec = env_spec(Some("zh-CN"), Some("Asia/Shanghai"), privacy_enabled);
+            let envs = build_env(&spec, apply_linux_privacy);
+            assert_eq!(envs.get("TZ").map(String::as_str), Some("Asia/Shanghai"));
+            for key in ["LANG", "LC_ALL", "LC_CTYPE"] {
+                assert_eq!(
+                    envs.get(key).map(String::as_str),
+                    Some("zh_CN.UTF-8"),
+                    "{key} (privacy={privacy_enabled}, linux_privacy={apply_linux_privacy})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_empty_locale_and_timezone_inherit_the_host() {
+        let spec = env_spec(Some(""), Some(""), true);
+        let envs = build_env(&spec, true);
+        for key in ["TZ", "LANG", "LC_ALL", "LC_CTYPE"] {
+            assert_eq!(
+                envs.get(key).cloned(),
+                env::var(key).ok(),
+                "{key} should be inherited verbatim from the host"
+            );
+        }
+    }
+
+    #[test]
+    fn unconfigured_locale_and_timezone_inherit_the_host() {
+        for (privacy_enabled, apply_linux_privacy) in [(true, true), (false, true), (false, false)] {
+            let spec = env_spec(None, None, privacy_enabled);
+            let envs = build_env(&spec, apply_linux_privacy);
+            for key in ["TZ", "LANG", "LC_ALL", "LC_CTYPE"] {
+                assert_eq!(
+                    envs.get(key).cloned(),
+                    env::var(key).ok(),
+                    "{key} (privacy={privacy_enabled}, linux_privacy={apply_linux_privacy})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_availability_checks_are_best_effort() {
+        assert_eq!(host_timezone_available(""), None);
+        assert_eq!(host_timezone_available("../etc/passwd"), Some(false));
+        assert_eq!(host_timezone_available("/etc/localtime"), Some(false));
+        // Only assert real zoneinfo lookups when the host ships a zoneinfo database at all.
+        if host_timezone_available("UTC").is_some() {
+            assert_eq!(host_timezone_available("UTC"), Some(true));
+            assert_eq!(host_timezone_available("Not/AZone"), Some(false));
+        }
+        assert_eq!(host_locale_available(""), None);
+        assert_ne!(host_locale_available("C"), Some(false));
+        // `C` / `POSIX` / `C.UTF-8` are always treated as available (macOS has no `C.UTF-8`)
+        assert_eq!(host_locale_available("C"), Some(true));
+        assert_eq!(host_locale_available("POSIX"), Some(true));
+        assert_eq!(host_locale_available("C.UTF-8"), Some(true));
+        // `zh_CN.UTF-8` and `zh_CN.utf8` must compare equal
+        assert_eq!(locale_key("zh_CN.UTF-8"), locale_key(" zh_cn.utf8 "));
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sc-mount-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn entry(host: &str, guest: &str, mode: MountMode) -> MountConfig {
+        MountConfig {
+            enabled: true,
+            host: host.to_string(),
+            guest: guest.to_string(),
+            mode,
+        }
+    }
+
+    #[test]
+    fn default_config_mounts_nothing_until_entries_are_configured() {
+        let root = tmp("default");
+        let home = root.join("home");
+        let data = root.join("data");
+        fs::create_dir_all(home.join(".config")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+
+        // Nothing is exposed by default: mounts only exist once `config.toml` declares them.
+        let mounts = resolve_mounts_for(
+            &crate::config::default_mounts(),
+            &home,
+            Path::new("/home/sandbox"),
+            &data,
+        )
+        .unwrap();
+        assert!(mounts.is_empty(), "unexpected default mounts: {mounts:?}");
+
+        // The `~/.config` example `sc init` writes into `config.toml` resolves as documented.
+        let mounts = resolve_mounts_for(
+            &[entry("~/.config", "~/.config", MountMode::Ro)],
+            &home,
+            Path::new("/home/sandbox"),
+            &data,
+        )
+        .unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].host_path, home.join(".config"));
+        assert_eq!(mounts[0].guest_path, PathBuf::from("/home/sandbox/.config"));
+        assert_eq!(mounts[0].mode, MountMode::Ro);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mounts_expand_tilde_and_env_and_default_guest_to_host_path() {
+        let root = tmp("expand");
+        let home = root.join("home");
+        let data = root.join("data");
+        fs::create_dir_all(home.join("data")).unwrap();
+        fs::create_dir_all(root.join("envdir")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+
+        // SAFETY: single-threaded test setup; the variable name is unique to this test.
+        unsafe { env::set_var("SC_TEST_MOUNT_DIR", root.join("envdir")) };
+
+        let mounts = resolve_mounts_for(
+            &[
+                entry("~/data", "", MountMode::Ro),
+                entry("${SC_TEST_MOUNT_DIR}/", "/mnt/cache", MountMode::Rw),
+            ],
+            &home,
+            Path::new("/home/sandbox"),
+            &data,
+        )
+        .unwrap();
+
+        // Empty `guest` keeps the host path; `~` resolves against the *host* home
+        assert_eq!(mounts[0].host_path, home.join("data"));
+        assert_eq!(mounts[0].guest_path, home.join("data"));
+        assert_eq!(mounts[0].mode, MountMode::Ro);
+
+        // `$VAR` expands from the host environment and `guest` is used verbatim
+        assert_eq!(mounts[1].host_path, root.join("envdir"));
+        assert_eq!(mounts[1].guest_path, PathBuf::from("/mnt/cache"));
+        assert_eq!(mounts[1].mode, MountMode::Rw);
+
+        unsafe { env::remove_var("SC_TEST_MOUNT_DIR") };
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn disabled_and_missing_entries_are_skipped() {
+        let root = tmp("skip");
+        let home = root.join("home");
+        let data = root.join("data");
+        fs::create_dir_all(home.join("real")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+
+        let mut off = entry("~/real", "/mnt/real", MountMode::Ro);
+        off.enabled = false;
+
+        let mounts = resolve_mounts_for(
+            &[off, entry("~/missing", "/mnt/missing", MountMode::Ro)],
+            &home,
+            Path::new("/home/sandbox"),
+            &data,
+        )
+        .unwrap();
+        assert!(mounts.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_and_protected_entries_are_rejected() {
+        let root = tmp("invalid");
+        let home = root.join("home");
+        let data = root.join("data");
+        fs::create_dir_all(home.join("data")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let guest_home = Path::new("/home/sandbox");
+
+        for (host, guest) in [
+            ("relative/path", ""),
+            ("~/data", "relative/guest"),
+            ("~/data", "/mnt/../etc"),
+            ("$SC_TEST_UNDEFINED_VAR", "/mnt/x"),
+        ] {
+            let err = resolve_mounts_for(
+                &[entry(host, guest, MountMode::Ro)],
+                &home,
+                guest_home,
+                &data,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("[[filesystem.mounts]] entry #1"),
+                "unexpected error for {host:?} -> {guest:?}: {err:#}"
+            );
+        }
+
+        // Shadowing sandbox-critical guest paths must be refused
+        for guest in [
+            "/",
+            "/usr",
+            "/etc",
+            "/proc",
+            "/run",
+            "/run/bin/claude",
+            "~",
+            "~/.claude",
+        ] {
+            let err = resolve_mounts_for(
+                &[entry("~/data", guest, MountMode::Ro)],
+                &home,
+                guest_home,
+                &data,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("refusing to mount onto guest path"),
+                "protected guest path {guest:?} was accepted: {err:#}"
+            );
+        }
+
+        // A sibling path under the sandbox home is fine
+        let ok = resolve_mounts_for(
+            &[entry("~/data", "~/.config", MountMode::Ro)],
+            &home,
+            guest_home,
+            &data,
+        )
+        .unwrap();
+        assert_eq!(ok[0].guest_path, PathBuf::from("/home/sandbox/.config"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn later_entry_wins_for_duplicate_guest_paths() {
+        let root = tmp("dup");
+        let home = root.join("home");
+        let data = root.join("data");
+        fs::create_dir_all(home.join("a")).unwrap();
+        fs::create_dir_all(home.join("b")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+
+        let mounts = resolve_mounts_for(
+            &[
+                entry("~/a", "/mnt/shared", MountMode::Ro),
+                entry("~/b", "/mnt/shared", MountMode::Rw),
+            ],
+            &home,
+            Path::new("/home/sandbox"),
+            &data,
+        )
+        .unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].host_path, home.join("b"));
+        assert_eq!(mounts[0].mode, MountMode::Rw);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn interactive_shell_always_resolves_to_a_usable_absolute_path() {
+        for pref in ["auto", "", "   ", "/bin/bash", "/definitely/not/here"] {
+            let shell = resolve_interactive_shell(pref);
+            assert!(shell.starts_with('/'), "pref {pref:?} -> {shell}");
+            assert!(Path::new(&shell).is_file(), "pref {pref:?} -> {shell}");
+        }
+    }
+
+    #[test]
+    fn shells_outside_the_exposed_system_roots_are_rejected() {
+        // Inside the exposed roots -> usable.
+        assert!(usable_guest_shell_in("/usr/bin/env", SANDBOX_VISIBLE_ROOTS).is_some());
+        // Outside them (the sandbox cannot reach it) -> rejected.
+        assert!(usable_guest_shell_in("/etc/passwd", SANDBOX_VISIBLE_ROOTS).is_none());
+        assert!(
+            usable_guest_shell_in("/home/someone/.local/bin/fish", SANDBOX_VISIBLE_ROOTS).is_none()
+        );
+        // Missing / relative -> rejected.
+        assert!(usable_guest_shell_in("/nonexistent/shell", SANDBOX_VISIBLE_ROOTS).is_none());
+        assert!(usable_guest_shell_in("bash", SANDBOX_VISIBLE_ROOTS).is_none());
+    }
+
+    #[test]
+    fn narrowed_roots_reject_shells_the_backend_does_not_expose() {
+        // A shell outside the roots the backend exposes must never be picked, even when it exists
+        // on the host (Linux hides `/opt` while masking the host OS identity).
+        assert!(usable_guest_shell_in("/usr/bin/env", &["/bin", "/sbin"]).is_none());
+        assert!(usable_guest_shell_in("/usr/bin/env", &["/usr", "/bin"]).is_some());
+        // With no reachable root at all the resolution still degrades to a plain `/bin/sh` path
+        // instead of failing the session.
+        assert_eq!(
+            resolve_system_shell("auto", &["/definitely/not/here"]),
+            "/bin/sh"
+        );
+    }
+
+    #[test]
+    fn claude_is_launched_through_the_login_shell_with_quoted_arguments() {
+        let argv = login_shell_claude_argv(
+            "/usr/bin/fish",
+            "/run/sandbox-claude/claude",
+            &["--resume".to_string(), "it's here".to_string()],
+        );
+        assert_eq!(argv[0], "/usr/bin/fish");
+        assert_eq!(argv[1], "-l");
+        assert_eq!(argv[2], "-c");
+        // `exec` keeps the TTY/exit code on `claude`; every argument stays one shell word.
+        assert_eq!(
+            argv[3],
+            "exec '/run/sandbox-claude/claude' '--resume' 'it'\\''s here'"
+        );
+
+        // No arguments still yields a valid `-c` script.
+        let bare = login_shell_claude_argv("/bin/sh", "/run/bin/claude", &[]);
+        assert_eq!(bare[3], "exec '/run/bin/claude'");
+    }
+
+    #[test]
+    fn host_path_is_mapped_into_the_sandbox_in_host_order() {
+        let root = tmp("hostpath");
+        let home = root.join("home");
+        let data = root.join("data");
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        fs::create_dir_all(home.join(".cargo/bin")).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        let host_home = fs::canonicalize(&home).unwrap();
+
+        let mut spec = env_spec(None, None, false);
+        spec.host_home = host_home.clone();
+        spec.paths.data_root = data;
+
+        let toolchains = vec![ResolvedToolchainMount {
+            host_path: host_home.join(".cargo/bin"),
+            guest_path: PathBuf::from("/var/local/toolchains/cargo/bin"),
+            add_to_path: true,
+            env_hint: None,
+        }];
+        let host_path = [
+            host_home.join(".local/bin").to_string_lossy().into_owned(),
+            host_home.join(".cargo/bin").to_string_lossy().into_owned(),
+            "/usr/bin".to_string(),
+            "/definitely/not/here".to_string(),
+            host_home.join("missing").to_string_lossy().into_owned(),
+        ]
+        .join(":");
+        let guest_home = Path::new("/home/sandbox");
+        let roots = &["/usr", "/bin"];
+
+        let plan = spec.map_host_path(&host_path, &toolchains, guest_home, roots, true);
+        // Host order is preserved; an entry already covered by a toolchain reuses its guest path.
+        assert_eq!(plan.entries[0], "/var/local/toolchains/local/bin");
+        assert_eq!(plan.entries[1], "/var/local/toolchains/cargo/bin");
+        assert!(plan.entries.contains(&"/usr/bin".to_string()));
+        // Unreachable or missing entries are dropped instead of dangling.
+        assert!(
+            !plan
+                .entries
+                .iter()
+                .any(|e| e.contains("definitely") || e.contains("missing")),
+            "{:?}",
+            plan.entries
+        );
+        // Writable sandbox-home bin dirs come before the base system dirs.
+        let local_bin = plan
+            .entries
+            .iter()
+            .position(|e| e == "/home/sandbox/.local/bin")
+            .unwrap();
+        let sys_bin = plan.entries.iter().position(|e| e == "/bin").unwrap();
+        assert!(local_bin < sys_bin);
+        // Exactly one extra mount: `~/.local/bin`, remapped so the host username never leaks.
+        assert_eq!(plan.mounts.len(), 1);
+        assert_eq!(plan.mounts[0].host_path, host_home.join(".local/bin"));
+        assert_eq!(
+            plan.mounts[0].guest_path,
+            PathBuf::from("/var/local/toolchains/local/bin")
+        );
+
+        // Without remapping (macOS Seatbelt) the entry stays at its host path.
+        let plan = spec.map_host_path(&host_path, &toolchains, guest_home, roots, false);
+        assert_eq!(plan.mounts[0].guest_path, host_home.join(".local/bin"));
+
+        // `auto_mount_toolchains = false` adds no mounts and drops those entries.
+        spec.config.filesystem.auto_mount_toolchains = false;
+        let plan = spec.map_host_path(&host_path, &toolchains, guest_home, roots, true);
+        assert!(plan.mounts.is_empty());
+        assert!(!plan.entries.iter().any(|e| e == "/var/local/toolchains/local/bin"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn passwd_lookup_returns_an_absolute_login_shell() {
+        if let Some(shell) = passwd_login_shell() {
+            assert!(shell.starts_with('/'), "{shell}");
+            assert!(!shell.ends_with("nologin"), "{shell}");
+        }
+    }
+}
+
 pub async fn run_sandbox(spec: &SandboxSpec) -> Result<i32> {
     #[cfg(target_os = "linux")]
     {
@@ -327,7 +1436,10 @@ pub async fn run_sandbox(spec: &SandboxSpec) -> Result<i32> {
     }
     #[cfg(target_os = "macos")]
     {
-        macos::run_seatbelt_sandbox(spec).await
+        match spec.config.macos.backend {
+            MacOsBackend::Seatbelt => macos::run_seatbelt_sandbox(spec).await,
+            MacOsBackend::Microvm => macos_vm::run_macos_microvm_sandbox(spec).await,
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {

@@ -371,6 +371,7 @@ fn ensure_pool_home_layout(pool_dir: &Path, disable_nested_sandbox: bool) -> Res
         &home.join(".cache"),
         &home.join(".config"),
         &home.join(".local").join("share"),
+        &home.join(".local").join("state"),
         &home.join("tmp"),
     ] {
         fs::create_dir_all(d)?;

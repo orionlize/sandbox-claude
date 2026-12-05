@@ -1,4 +1,4 @@
-use crate::config::SandboxNetStack;
+use crate::config::{MountMode, SandboxNetStack};
 use crate::paths::sanitize_name;
 use crate::sandbox::{SandboxSpec, SandboxTarget};
 use anyhow::{Context, Result};
@@ -32,6 +32,8 @@ pub struct BwrapLaunchPlan {
 struct GuestPaths {
     user: String,
     home: PathBuf,
+    /// System shell of every session: exported as `$SHELL`, written into the spoofed
+    /// `/etc/passwd`, started directly by `sc shell`, and used to launch `claude`.
     shell: String,
     workspace: PathBuf,
     gate_bin: &'static str,
@@ -50,10 +52,19 @@ fn resolve_guest_paths(spec: &SandboxSpec) -> GuestPaths {
         _ => ("sandbox".to_string(), PathBuf::from(DEFAULT_GUEST_SANDBOX_HOME)),
     };
 
-    let shell = if Path::new("/bin/bash").exists() {
-        "/bin/bash".to_string()
+    // Every session should feel exactly like the host: use the host user's login shell (fish,
+    // zsh, …) whenever the sandbox can actually reach it, and degrade to bash/sh otherwise.
+    // `/opt` is deliberately NOT exposed while masking the host OS identity, so a login shell
+    // living there is unreachable and must not be picked.
+    let shell = if mask_os {
+        let roots: Vec<&str> = crate::sandbox::SANDBOX_VISIBLE_ROOTS
+            .iter()
+            .copied()
+            .filter(|root| *root != "/opt")
+            .collect();
+        crate::sandbox::resolve_system_shell(&spec.config.sandbox.shell, &roots)
     } else {
-        "/bin/sh".to_string()
+        crate::sandbox::resolve_interactive_shell(&spec.config.sandbox.shell)
     };
 
     let workspace = if virtual_ws {
@@ -178,10 +189,9 @@ fn mount_whitelisted_etc(
     }
 
     // Timezone (`/etc/localtime` bound directly as a regular file, zero host symlink leak!)
-    let tz = spec.config.privacy.timezone.trim();
-    if !tz.is_empty() && !tz.contains("..") && !tz.starts_with('/') {
-        let zone_file = Path::new("/usr/share/zoneinfo").join(tz);
-        if zone_file.is_file() {
+    let tz = spec.config.effective_sandbox_timezone_for_backend();
+    if !tz.is_empty() {
+        if let Some(zone_file) = crate::sandbox::host_zoneinfo_file(&tz) {
             pre_args.extend([
                 "--ro-bind".into(),
                 zone_file.to_string_lossy().into_owned(),
@@ -298,25 +308,33 @@ fn append_privacy_mounts(
             }
         }
     }
+}
 
-    // 3. Timezone override when not using whitelisted `/etc`
-    if !using_whitelisted_etc {
-        let tz = privacy.timezone.trim();
-        if !tz.is_empty() && !tz.contains("..") && !tz.starts_with('/') {
-            let zone_file = Path::new("/usr/share/zoneinfo").join(tz);
-            if zone_file.is_file() {
-                if let Some(dest) = resolve_existing_bind_dest("/etc/localtime") {
-                    pre_args.extend([
-                        "--ro-bind".into(),
-                        zone_file.to_string_lossy().into_owned(),
-                        dest,
-                    ]);
-                }
-            }
-            if let Some(dest) = resolve_existing_bind_dest("/etc/timezone") {
-                ro_bind_data.push((dest, format!("{}\n", tz)));
-            }
+/// Applies the configured sandbox timezone when the whole host `/etc` is mounted read-only
+/// (the whitelisted-`/etc` path injects it in [`mount_whitelisted_etc`] instead).
+///
+/// Runs regardless of `[privacy] enabled`: language/timezone are sandbox settings, not part of
+/// device fingerprint masking.
+fn append_timezone_mounts(
+    spec: &SandboxSpec,
+    pre_args: &mut Vec<String>,
+    ro_bind_data: &mut Vec<(String, String)>,
+) {
+    let tz = spec.config.effective_sandbox_timezone_for_backend();
+    if tz.is_empty() {
+        return;
+    }
+    if let Some(zone_file) = crate::sandbox::host_zoneinfo_file(&tz) {
+        if let Some(dest) = resolve_existing_bind_dest("/etc/localtime") {
+            pre_args.extend([
+                "--ro-bind".into(),
+                zone_file.to_string_lossy().into_owned(),
+                dest,
+            ]);
         }
+    }
+    if let Some(dest) = resolve_existing_bind_dest("/etc/timezone") {
+        ro_bind_data.push((dest, format!("{}\n", tz)));
     }
 }
 
@@ -340,6 +358,40 @@ fn push_identity_namespace_args(
     }
 }
 
+/// Read-only roots this plan really exposes, used to decide which host `$PATH` entries exist
+/// inside the sandbox: `/opt` is left out while the host OS identity is masked.
+fn linux_visible_roots(spec: &SandboxSpec) -> Vec<&'static str> {
+    let mask_os = spec.config.privacy.enabled && spec.config.privacy.mask_os_identity;
+    crate::sandbox::SANDBOX_VISIBLE_ROOTS
+        .iter()
+        .copied()
+        .filter(|root| !(mask_os && *root == "/opt"))
+        .collect()
+}
+
+/// Appends `--ro-bind` / `--bind` arguments for every resolved `[[filesystem.mounts]]` entry.
+fn append_configured_mounts(
+    spec: &SandboxSpec,
+    guest_home: &Path,
+    guest_workspace: &Path,
+    pre_args: &mut Vec<String>,
+) -> Result<()> {
+    let mounts = spec.resolve_mounts(guest_home)?;
+    crate::sandbox::reject_shadowed_guest_path(&mounts, guest_workspace, "the sandbox workspace")?;
+    for m in &mounts {
+        let flag = match m.mode {
+            MountMode::Ro => "--ro-bind",
+            MountMode::Rw => "--bind",
+        };
+        pre_args.extend([
+            flag.into(),
+            m.host_path.to_string_lossy().into_owned(),
+            m.guest_path.to_string_lossy().into_owned(),
+        ]);
+    }
+    Ok(())
+}
+
 /// Builds the complete `bwrap` launch plan for Linux proxy/loopback namespace isolation.
 pub fn build_bwrap_plan(spec: &SandboxSpec, self_exe: &Path) -> Result<BwrapLaunchPlan> {
     let mut pre_args: Vec<String> = Vec::new();
@@ -348,7 +400,16 @@ pub fn build_bwrap_plan(spec: &SandboxSpec, self_exe: &Path) -> Result<BwrapLaun
 
     let guest = resolve_guest_paths(spec);
     let remap_toolchains = spec.config.privacy.enabled && spec.config.privacy.virtual_workspace;
-    let resolved_toolchains = spec.resolve_toolchain_mounts(remap_toolchains);
+    let mut resolved_toolchains = spec.resolve_toolchain_mounts(remap_toolchains);
+    // The sandbox PATH mirrors the host `$PATH`: entries under the host home / runtime dir that no
+    // toolchain covers get their own read-only mount here.
+    let host_path = spec.resolve_host_path(
+        &resolved_toolchains,
+        &guest.home,
+        &linux_visible_roots(spec),
+        remap_toolchains,
+    );
+    resolved_toolchains.extend(host_path.mounts.iter().cloned());
 
     // 1. Namespace isolation (PID / IPC / UTS / Mount / User + Network)
     pre_args.push("--unshare-all".into());
@@ -418,6 +479,10 @@ pub fn build_bwrap_plan(spec: &SandboxSpec, self_exe: &Path) -> Result<BwrapLaun
     let guest_ws_str = guest.workspace.to_string_lossy().into_owned();
     pre_args.extend(["--bind".into(), host_ws_str, guest_ws_str.clone()]);
 
+    // 7b. User-configured directory mounts (`[[filesystem.mounts]]`), after the sandbox home and
+    // workspace so they can expose host paths inside either, but before the protective masks below.
+    append_configured_mounts(spec, &guest.home, &guest.workspace, &mut pre_args)?;
+
     // 8. Protect `.git/hooks` against sandbox-to-host escape via malicious Git hooks
     if spec.config.filesystem.protect_git_hooks {
         let host_hooks = spec.workspace.join(".git").join("hooks");
@@ -460,7 +525,11 @@ pub fn build_bwrap_plan(spec: &SandboxSpec, self_exe: &Path) -> Result<BwrapLaun
                 resolved.real_path.to_string_lossy().into_owned(),
                 guest.claude_bin.into(),
             ]);
-            (PathBuf::from(guest.claude_bin), cargs.clone())
+            // `claude` starts through the session's system shell (as a login shell) instead of
+            // being exec'd directly, so the user's shell profile is loaded first.
+            let argv =
+                crate::sandbox::login_shell_claude_argv(&guest.shell, guest.claude_bin, cargs);
+            (PathBuf::from(&argv[0]), argv[1..].to_vec())
         }
         SandboxTarget::Shell { args: sargs } => (PathBuf::from(&guest.shell), sargs.clone()),
     };
@@ -477,23 +546,32 @@ pub fn build_bwrap_plan(spec: &SandboxSpec, self_exe: &Path) -> Result<BwrapLaun
         false
     };
 
+    // The shell this session presents: `sc shell` runs it directly and a Claude Code session
+    // starts `claude` through it, both advertising it through `$SHELL` and the spoofed
+    // `/etc/passwd`.
+    let session_shell = guest.shell.clone();
+
     // 12. Device fingerprint masking & synthetic OS/hardware injection
     append_privacy_mounts(
         spec,
-        &guest.shell,
+        &session_shell,
         use_whitelisted_etc,
         &mut pre_args,
         &mut ro_bind_data,
     );
+    if !use_whitelisted_etc {
+        append_timezone_mounts(spec, &mut pre_args, &mut ro_bind_data);
+    }
 
     // 13. Sanitized environment variables
-    let envs = spec.build_sanitized_env(
+    let mut envs = spec.build_sanitized_env(
         &guest.home,
         &guest.user,
-        &guest.shell,
+        &session_shell,
         &resolved_toolchains,
         true,
     );
+    envs.insert("PATH".to_string(), host_path.entries.join(":"));
     for (k, v) in envs {
         pre_args.extend(["--setenv".into(), k, v]);
     }
@@ -544,7 +622,16 @@ pub fn build_bwrap_plan_for_tun(
 
     let guest = resolve_guest_paths(spec);
     let remap_toolchains = spec.config.privacy.enabled && spec.config.privacy.virtual_workspace;
-    let resolved_toolchains = spec.resolve_toolchain_mounts(remap_toolchains);
+    let mut resolved_toolchains = spec.resolve_toolchain_mounts(remap_toolchains);
+    // The sandbox PATH mirrors the host `$PATH`: entries under the host home / runtime dir that no
+    // toolchain covers get their own read-only mount here.
+    let host_path = spec.resolve_host_path(
+        &resolved_toolchains,
+        &guest.home,
+        &linux_visible_roots(spec),
+        remap_toolchains,
+    );
+    resolved_toolchains.extend(host_path.mounts.iter().cloned());
 
     // 1. Isolate mount/PID/IPC/UTS/user while sharing our private tun0 netns; drop all caps & run non-root
     pre_args.push("--unshare-all".into());
@@ -640,6 +727,9 @@ pub fn build_bwrap_plan_for_tun(
     let guest_ws_str = guest.workspace.to_string_lossy().into_owned();
     pre_args.extend(["--bind".into(), host_ws_str, guest_ws_str.clone()]);
 
+    // 7b. User-configured directory mounts (`[[filesystem.mounts]]`)
+    append_configured_mounts(spec, &guest.home, &guest.workspace, &mut pre_args)?;
+
     // 8. Protect `.git/hooks`
     if spec.config.filesystem.protect_git_hooks {
         let host_hooks = spec.workspace.join(".git").join("hooks");
@@ -679,28 +769,41 @@ pub fn build_bwrap_plan_for_tun(
                 resolved.real_path.to_string_lossy().into_owned(),
                 guest.claude_bin.into(),
             ]);
-            (PathBuf::from(guest.claude_bin), cargs.clone())
+            // `claude` starts through the session's system shell (as a login shell) instead of
+            // being exec'd directly, so the user's shell profile is loaded first.
+            let argv =
+                crate::sandbox::login_shell_claude_argv(&guest.shell, guest.claude_bin, cargs);
+            (PathBuf::from(&argv[0]), argv[1..].to_vec())
         }
         SandboxTarget::Shell { args: sargs } => (PathBuf::from(&guest.shell), sargs.clone()),
     };
 
+    // The shell this session presents: `sc shell` runs it directly and a Claude Code session
+    // starts `claude` through it, both advertising it through `$SHELL` and the spoofed
+    // `/etc/passwd`.
+    let session_shell = guest.shell.clone();
+
     // 11. Device fingerprint masking & synthetic OS/hardware injection
     append_privacy_mounts(
         spec,
-        &guest.shell,
+        &session_shell,
         use_whitelisted_etc,
         &mut pre_args,
         &mut ro_bind_data,
     );
+    if !use_whitelisted_etc {
+        append_timezone_mounts(spec, &mut pre_args, &mut ro_bind_data);
+    }
 
     // 12. Sanitized environment variables (NO HTTP_PROXY needed: tun0 captures all TCP/DNS at L3!)
     let mut envs = spec.build_sanitized_env(
         &guest.home,
         &guest.user,
-        &guest.shell,
+        &session_shell,
         &resolved_toolchains,
         true,
     );
+    envs.insert("PATH".to_string(), host_path.entries.join(":"));
     if !(spec.config.privacy.enabled && spec.config.privacy.hide_sandbox_markers) {
         envs.insert("SANDBOX_CLAUDE_NET_STACK".to_string(), "tun".to_string());
     }
@@ -1022,6 +1125,11 @@ mod tests {
     fn sample_spec(privacy_enabled: bool) -> SandboxSpec {
         let mut cfg = Config::default();
         cfg.privacy.enabled = privacy_enabled;
+        // Keep plans deterministic: individual tests opt into `[[filesystem.mounts]]` explicitly,
+        // and pin the sandbox language/timezone instead of inheriting the test machine's.
+        cfg.filesystem.mounts.clear();
+        cfg.sandbox.locale = Some("C.UTF-8".into());
+        cfg.sandbox.timezone = Some("UTC".into());
         let profile = if privacy_enabled {
             Some(DeviceProfile {
                 version: 1,
@@ -1032,6 +1140,8 @@ mod tests {
                 machine_id: "0123456789abcdef0123456789abcdef".into(),
                 boot_id: "11111111-2222-4333-8444-555555555555".into(),
                 root_fs_uuid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+                hardware_uuid: "99999999-8888-4777-8666-555555555555".into(),
+                mac_address: "52:54:00:11:22:33".into(),
                 cpu_model: "ARM Neoverse-N1".into(),
                 cpu_cores: 8,
                 mem_total_kb: 32_458_624,
@@ -1167,7 +1277,111 @@ mod tests {
         assert!(plan.pre_args.windows(2).any(|w| {
             w == ["--chdir", "/home/realuser/projects/my-app"]
         }));
-        assert!(plan.ro_bind_data.is_empty());
+        // No OS/hardware identity spoofing is injected ...
+        assert!(
+            !plan.ro_bind_data.iter().any(|(dest, _)| dest.starts_with("/proc/")
+                || dest == "/etc/machine-id"
+                || dest == "/etc/passwd"
+                || dest == "/var/lib/dbus/machine-id"),
+            "unexpected identity overrides: {:?}",
+            plan.ro_bind_data
+        );
+        // ... but language & timezone are sandbox settings, not privacy features
+        assert!(plan.pre_args.windows(3).any(|w| {
+            w == ["--setenv", "TZ", "UTC"]
+        }));
+        assert!(plan.pre_args.windows(3).any(|w| {
+            w == ["--setenv", "LANG", "C.UTF-8"]
+        }));
+    }
+
+    #[test]
+    fn tun_plan_applies_custom_sandbox_locale_and_timezone() {
+        let mut spec = sample_spec(false);
+        spec.config.sandbox.locale = Some("zh-CN".into());
+        spec.config.sandbox.timezone = Some("Asia/Shanghai".into());
+
+        let plan = build_bwrap_plan_for_tun(&spec, Path::new("/tmp/resolv.conf"), 1001, 1001)
+            .unwrap();
+
+        assert!(plan.pre_args.windows(3).any(|w| {
+            w == ["--setenv", "TZ", "Asia/Shanghai"]
+        }));
+        for key in ["LANG", "LC_ALL", "LC_CTYPE"] {
+            assert!(
+                plan.pre_args
+                    .windows(3)
+                    .any(|w| w == ["--setenv", key, "zh_CN.UTF-8"]),
+                "missing {key}"
+            );
+        }
+
+        // `/etc/localtime` is rebound to the requested zone whenever the host ships it
+        if let Some(zone) = crate::sandbox::host_zoneinfo_file("Asia/Shanghai") {
+            let zone = zone.to_string_lossy().into_owned();
+            assert!(
+                plan.pre_args
+                    .windows(3)
+                    .any(|w| w[0] == "--ro-bind" && w[1] == zone),
+                "zoneinfo file {zone} not bound; args: {:?}",
+                plan.pre_args
+            );
+        }
+        // `/etc/timezone` carries the zone name when the host has such a file
+        if Path::new("/etc/timezone").exists() {
+            assert!(
+                plan.ro_bind_data
+                    .iter()
+                    .any(|(dest, content)| dest.ends_with("/etc/timezone")
+                        && content.trim() == "Asia/Shanghai"),
+                "ro_bind_data: {:?}",
+                plan.ro_bind_data
+            );
+        }
+    }
+
+    #[test]
+    fn tun_plan_inherits_host_locale_and_timezone_when_unset() {
+        let mut spec = sample_spec(true);
+        spec.config.sandbox.locale = None;
+        spec.config.sandbox.timezone = None;
+
+        let plan = build_bwrap_plan_for_tun(&spec, Path::new("/tmp/resolv.conf"), 1001, 1001)
+            .unwrap();
+
+        // Nothing is forced: every locale/timezone var is only present when the host exports it,
+        // and then with the host's own value.
+        for key in ["TZ", "LANG", "LC_ALL", "LC_CTYPE"] {
+            let injected = plan
+                .pre_args
+                .windows(3)
+                .find(|w| w[0] == "--setenv" && w[1] == key)
+                .map(|w| w[2].clone());
+            assert_eq!(injected, std::env::var(key).ok(), "{key}");
+        }
+        // No synthetic `/etc/timezone` content is injected, and `/etc/localtime` may only mirror
+        // the host's own zone (canonicalized), never a zone chosen by the sandbox.
+        assert!(
+            !plan
+                .ro_bind_data
+                .iter()
+                .any(|(dest, _)| dest.ends_with("/etc/timezone")),
+            "unexpected /etc/timezone override in {:?}",
+            plan.ro_bind_data
+        );
+        if let Ok(host_localtime) = std::fs::canonicalize("/etc/localtime") {
+            let host_localtime = host_localtime.to_string_lossy().into_owned();
+            for w in plan
+                .pre_args
+                .windows(3)
+                .filter(|w| w[0] == "--ro-bind" && w[2].ends_with("/etc/localtime"))
+            {
+                assert_eq!(
+                    w[1], host_localtime,
+                    "/etc/localtime must mirror the host zone when nothing is configured"
+                );
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1189,6 +1403,11 @@ mod tests {
 
         let mut cfg = Config::default();
         cfg.filesystem.deny_workspace_paths = vec![".env".into()];
+        // This test targets privacy masking only; don't mount the real host ~/.config
+        cfg.filesystem.mounts.clear();
+        // Pin language/timezone so the assertions do not depend on the test machine's environment
+        cfg.sandbox.locale = Some("C.UTF-8".into());
+        cfg.sandbox.timezone = Some("UTC".into());
         let profile = crate::device_identity::load_or_create_profile(&sandbox_home).unwrap();
 
         let mut spec = SandboxSpec::build(
@@ -1241,7 +1460,9 @@ mod tests {
 
         // Spawn bwrap via our real `spawn_bwrap_plan` and capture stdout
         let out_file = sandbox_home.join("probe.out");
-        let redirect_cmd = format!("({}) > ~/probe.out", plan.post_args.last().unwrap());
+        // Redirect inside the command itself (not with a POSIX `( ... )` subshell) so the test
+        // also works when the guest shell is not a POSIX shell (e.g. fish).
+        let redirect_cmd = format!("{} > ~/probe.out", plan.post_args.last().unwrap());
         *plan.post_args.last_mut().unwrap() = redirect_cmd;
 
         let mut child = spawn_bwrap_plan(&plan, None).unwrap();
@@ -1268,5 +1489,364 @@ mod tests {
         assert!(output.contains(&format!("MEM={}\n", profile.mem_total_kb)), "output:\n{}", output);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_bwrap_exec_applies_custom_sandbox_locale_and_timezone() {
+        if crate::claude_bin::which_in_path("bwrap").is_none() {
+            return;
+        }
+        // Needs the real zone file; skip on hosts without a zoneinfo database.
+        if crate::sandbox::host_zoneinfo_file("Asia/Shanghai").is_none() {
+            return;
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "sandbox-claude-live-locale-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let ws = tmp_root.join("locale-repo");
+        let sandbox_home = tmp_root.join("pools/default/home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(sandbox_home.join(".claude")).unwrap();
+
+        let mut cfg = Config::default();
+        // Don't mount the real host ~/.config
+        cfg.filesystem.mounts.clear();
+        cfg.sandbox.locale = Some("zh-CN".into());
+        cfg.sandbox.timezone = Some("Asia/Shanghai".into());
+        let profile = crate::device_identity::load_or_create_profile(&sandbox_home).unwrap();
+
+        let mut spec = SandboxSpec::build(
+            ws.clone(),
+            GatePaths {
+                data_root: tmp_root.clone(),
+                sandbox_home: sandbox_home.clone(),
+                claude_config_dir: sandbox_home.join(".claude"),
+                run_dir: tmp_root.join("run"),
+                logs_dir: tmp_root.join("logs"),
+                shared_claude: true,
+                scope_label: "shared:default".into(),
+            },
+            SandboxTarget::Shell {
+                args: vec![
+                    "-c".into(),
+                    "printf 'TZ=%s\\nLANG=%s\\nLC_ALL=%s\\nLC_CTYPE=%s\\nZONE=%s\\nETCTZ=%s\\n' \
+                     \"$TZ\" \"$LANG\" \"$LC_ALL\" \"$LC_CTYPE\" \
+                     \"$(date +%Z)\" \"$(cat /etc/timezone 2>/dev/null)\""
+                        .into(),
+                ],
+            },
+            cfg,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        spec.device_profile = Some(profile);
+
+        let resolv = tmp_root.join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 10.200.0.1\n").unwrap();
+
+        let mut plan = build_bwrap_plan_for_tun(&spec, &resolv, 1001, 1001).unwrap();
+        // Remove `--share-net` so this unit test runs in a self-contained unshared netns
+        plan.pre_args.retain(|a| a != "--share-net");
+
+        let out_file = sandbox_home.join("probe.out");
+        let redirect_cmd = format!("{} > ~/probe.out", plan.post_args.last().unwrap());
+        *plan.post_args.last_mut().unwrap() = redirect_cmd;
+
+        let mut child = spawn_bwrap_plan(&plan, None).unwrap();
+        let status = child.wait().await.unwrap();
+        assert!(status.success(), "bwrap exited with {:?}", status);
+
+        let output = std::fs::read_to_string(&out_file).unwrap();
+        assert!(output.contains("TZ=Asia/Shanghai\n"), "output:\n{}", output);
+        assert!(output.contains("LANG=zh_CN.UTF-8\n"), "output:\n{}", output);
+        assert!(output.contains("LC_ALL=zh_CN.UTF-8\n"), "output:\n{}", output);
+        assert!(output.contains("LC_CTYPE=zh_CN.UTF-8\n"), "output:\n{}", output);
+        // `/etc/localtime` really points at the requested zone (China Standard Time)
+        assert!(output.contains("ZONE=CST\n"), "output:\n{}", output);
+        assert!(output.contains("ETCTZ=Asia/Shanghai\n"), "output:\n{}", output);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn plan_path_entries_are_all_reachable_inside_the_sandbox() {
+        let spec = sample_spec(false);
+        let plan =
+            build_bwrap_plan_for_tun(&spec, Path::new("/tmp/resolv.conf"), 1001, 1001).unwrap();
+
+        let path = plan
+            .pre_args
+            .windows(3)
+            .find(|w| w[0] == "--setenv" && w[1] == "PATH")
+            .map(|w| w[2].clone())
+            .expect("PATH is not set");
+        let mut bind_dests: Vec<String> = Vec::new();
+        let mut i = 0;
+        while i + 2 < plan.pre_args.len() {
+            if plan.pre_args[i] == "--ro-bind" || plan.pre_args[i] == "--bind" {
+                bind_dests.push(plan.pre_args[i + 2].clone());
+                i += 3;
+            } else {
+                i += 1;
+            }
+        }
+
+        for entry in path.split(':') {
+            // Writable sandbox-home bin dirs need no mount.
+            if entry.starts_with("/home/sandbox/") {
+                continue;
+            }
+            let bound = bind_dests
+                .iter()
+                .any(|d| entry == d || entry.starts_with(&format!("{d}/")));
+            let system = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/opt"]
+                .iter()
+                .any(|root| entry.starts_with(root));
+            assert!(
+                bound || system,
+                "PATH entry `{entry}` is not reachable inside the sandbox (PATH={path})"
+            );
+        }
+
+        // The base system dirs and the sandbox-home bin dirs are always present.
+        for must in ["/usr/bin", "/bin", "/home/sandbox/.local/bin"] {
+            assert!(
+                path.split(':').any(|e| e == must),
+                "PATH is missing {must}: {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn plans_bind_configured_mounts_with_their_mode_under_the_guest_home() {
+        let tmp_root = std::env::temp_dir().join(format!("sc-mount-plan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let host_ro = tmp_root.join("host/ro-data");
+        let host_rw = tmp_root.join("host/rw-data");
+        std::fs::create_dir_all(&host_ro).unwrap();
+        std::fs::create_dir_all(&host_rw).unwrap();
+
+        let mut spec = sample_spec(true);
+        spec.paths.sandbox_home = tmp_root.join("pool/home");
+        spec.paths.data_root = tmp_root.join("data");
+        spec.config.filesystem.mounts = vec![
+            crate::config::MountConfig {
+                enabled: true,
+                host: host_ro.to_string_lossy().into_owned(),
+                guest: "~/.config".into(),
+                mode: crate::config::MountMode::Ro,
+            },
+            crate::config::MountConfig {
+                enabled: true,
+                host: host_rw.to_string_lossy().into_owned(),
+                guest: "/mnt/shared".into(),
+                mode: crate::config::MountMode::Rw,
+            },
+        ];
+
+        let plan =
+            build_bwrap_plan_for_tun(&spec, Path::new("/tmp/resolv.conf"), 1001, 1001).unwrap();
+        assert!(
+            plan.pre_args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", host_ro.to_str().unwrap(), "/home/alex/.config"])
+        );
+        assert!(
+            plan.pre_args
+                .windows(3)
+                .any(|w| w == ["--bind", host_rw.to_str().unwrap(), "/mnt/shared"])
+        );
+        // The sandbox home bind must precede any mount nested inside it
+        let home_idx = plan
+            .pre_args
+            .iter()
+            .position(|a| a == "/home/alex")
+            .unwrap();
+        let cfg_idx = plan
+            .pre_args
+            .iter()
+            .position(|a| a == "/home/alex/.config")
+            .unwrap();
+        assert!(home_idx < cfg_idx);
+
+        let proxy_plan = build_bwrap_plan(&spec, Path::new("/usr/bin/true")).unwrap();
+        assert!(
+            proxy_plan
+                .pre_args
+                .windows(3)
+                .any(|w| w == ["--ro-bind", host_ro.to_str().unwrap(), "/home/alex/.config"])
+        );
+        assert!(
+            proxy_plan
+                .pre_args
+                .windows(3)
+                .any(|w| w == ["--bind", host_rw.to_str().unwrap(), "/mnt/shared"])
+        );
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_bwrap_configured_mounts_honor_ro_and_rw_modes() {
+        if crate::claude_bin::which_in_path("bwrap").is_none() {
+            return;
+        }
+        let tmp_root = std::env::temp_dir().join(format!(
+            "sandbox-claude-live-mount-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let ws = tmp_root.join("ws");
+        let sandbox_home = tmp_root.join("pools/default/home");
+        let host_ro = tmp_root.join("host/ro-data");
+        let host_rw = tmp_root.join("host/rw-data");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(sandbox_home.join(".claude")).unwrap();
+        std::fs::create_dir_all(sandbox_home.join(".config")).unwrap();
+        std::fs::create_dir_all(&host_ro).unwrap();
+        std::fs::create_dir_all(&host_rw).unwrap();
+        std::fs::write(host_ro.join("config"), "host-ro").unwrap();
+        std::fs::write(host_rw.join("data"), "host-rw").unwrap();
+
+        let mut spec = sample_spec(false);
+        spec.workspace = ws.clone();
+        spec.paths.sandbox_home = sandbox_home.clone();
+        spec.paths.data_root = tmp_root.join("data");
+        spec.toolchains.clear();
+        spec.config.filesystem.mounts = vec![
+            crate::config::MountConfig {
+                enabled: true,
+                host: host_ro.to_string_lossy().into_owned(),
+                guest: "~/.config".into(),
+                mode: crate::config::MountMode::Ro,
+            },
+            crate::config::MountConfig {
+                enabled: true,
+                host: host_rw.to_string_lossy().into_owned(),
+                guest: "/mnt/shared".into(),
+                mode: crate::config::MountMode::Rw,
+            },
+        ];
+        spec.target = SandboxTarget::Shell {
+            args: vec![
+                "-c".into(),
+                // POSIX-only script: pin the guest shell to /bin/sh (the host login shell may be fish)
+                "cat $HOME/.config/config > $HOME/out.txt; \
+                 if echo nope > $HOME/.config/config 2>/dev/null; then echo RO_WRITE=yes >> $HOME/out.txt; else echo RO_WRITE=no >> $HOME/out.txt; fi; \
+                 cat /mnt/shared/data >> $HOME/out.txt; \
+                 if echo sandbox > /mnt/shared/data; then echo RW_WRITE=yes >> $HOME/out.txt; else echo RW_WRITE=no >> $HOME/out.txt; fi"
+                    .into(),
+            ],
+        };
+        spec.config.sandbox.shell = "/bin/sh".into();
+
+        let resolv = tmp_root.join("resolv.conf");
+        std::fs::write(&resolv, "nameserver 10.200.0.1\n").unwrap();
+        let mut plan = build_bwrap_plan_for_tun(&spec, &resolv, 1001, 1001).unwrap();
+        plan.pre_args.retain(|a| a != "--share-net");
+        // Use the real uid so the sandbox home stays writable in an unprivileged userns
+        let uid = unsafe { libc::geteuid() }.to_string();
+        let gid = unsafe { libc::getegid() }.to_string();
+        for i in 0..plan.pre_args.len().saturating_sub(1) {
+            if plan.pre_args[i] == "--uid" {
+                plan.pre_args[i + 1] = uid.clone();
+            } else if plan.pre_args[i] == "--gid" {
+                plan.pre_args[i + 1] = gid.clone();
+            }
+        }
+
+        let mut child = spawn_bwrap_plan(&plan, None).unwrap();
+        assert!(child.wait().await.unwrap().success());
+        let out = std::fs::read_to_string(sandbox_home.join("out.txt")).unwrap();
+        assert!(out.contains("host-ro"), "out:\n{}", out);
+        assert!(out.contains("RO_WRITE=no"), "out:\n{}", out);
+        assert!(out.contains("host-rw"), "out:\n{}", out);
+        assert!(out.contains("RW_WRITE=yes"), "out:\n{}", out);
+        // Read-only mount never leaks sandbox writes back to the host
+        assert_eq!(
+            std::fs::read_to_string(host_ro.join("config")).unwrap(),
+            "host-ro"
+        );
+        // Read-write mount writes straight through to the host
+        assert_eq!(
+            std::fs::read_to_string(host_rw.join("data"))
+                .unwrap()
+                .trim(),
+            "sandbox"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn claude_sessions_start_through_the_system_login_shell() {
+        let mut spec = sample_spec(true);
+        // Pin the shell so the assertions do not depend on the test machine's login shell.
+        spec.config.sandbox.shell = "/bin/sh".into();
+        spec.target = SandboxTarget::Claude {
+            resolved: crate::claude_bin::ResolvedClaude {
+                original_path: PathBuf::from("/home/realuser/.local/bin/claude"),
+                real_path: PathBuf::from("/home/realuser/.local/share/claude/versions/2.1.0"),
+                extra_ro_dirs: vec![],
+            },
+            args: vec!["--resume".into(), "it's here".into()],
+        };
+
+        let shell = crate::sandbox::resolve_interactive_shell(&spec.config.sandbox.shell);
+        // `hide_sandbox_markers` is on in this spec, so claude lives at the neutral guest path.
+        let expected_script = "exec '/run/bin/claude' '--resume' 'it'\\''s here'";
+
+        let proxy_plan = build_bwrap_plan(&spec, Path::new("/usr/bin/true")).unwrap();
+        let tun_plan =
+            build_bwrap_plan_for_tun(&spec, Path::new("/tmp/resolv.conf"), 1001, 1001).unwrap();
+
+        for plan in [&proxy_plan, &tun_plan] {
+            // `$SHELL` and the spoofed `/etc/passwd` advertise the system shell, never a
+            // hardcoded `/bin/bash`.
+            assert!(
+                plan.pre_args
+                    .windows(3)
+                    .any(|w| w == ["--setenv", "SHELL", shell.as_str()]),
+                "SHELL is not {shell}: {:?}",
+                plan.pre_args
+            );
+            let passwd = plan
+                .ro_bind_data
+                .iter()
+                .find(|(dest, _)| dest == "/etc/passwd")
+                .map(|(_, content)| content.as_str())
+                .expect("spoofed /etc/passwd missing");
+            assert!(passwd.ends_with(&format!(":{shell}\n")), "{passwd}");
+        }
+
+        // Proxy mode hands the shell (not claude) to `__sandbox-exec --target`.
+        let target_idx = proxy_plan
+            .post_args
+            .iter()
+            .position(|a| a == "--target")
+            .expect("--target missing");
+        let proxy_tail: Vec<&str> = proxy_plan.post_args[target_idx + 1..]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            proxy_tail,
+            vec![shell.as_str(), "--", "-l", "-c", expected_script]
+        );
+
+        // TUN mode execs the shell directly (`bwrap -- <shell> …`); `exec` then replaces it with
+        // claude, so the TTY, signals and exit code all belong to claude.
+        let tun_args: Vec<&str> = tun_plan.post_args.iter().map(String::as_str).collect();
+        assert_eq!(
+            tun_args,
+            vec!["--", shell.as_str(), "-l", "-c", expected_script]
+        );
     }
 }

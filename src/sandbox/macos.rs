@@ -1,16 +1,78 @@
 #![allow(dead_code)]
 
-use crate::sandbox::{SandboxSpec, SandboxTarget};
-use anyhow::Result;
+use crate::config::MountMode;
+use crate::sandbox::{ResolvedMount, SandboxSpec, SandboxTarget};
+use anyhow::{Context, Result};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+/// Roots the generated SBPL profile grants read access to. A login shell must live inside one of
+/// them to be usable inside the Seatbelt sandbox (see [`generate_seatbelt_profile_with_mounts`]).
+const SEATBELT_SHELL_ROOTS: &[&str] = &[
+    "/System",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/Library",
+    "/opt/homebrew",
+    "/usr/local",
+];
+
+/// Every root the generated SBPL profile grants read access to; a host `$PATH` entry outside them
+/// (and outside the mounts) does not exist inside the Seatbelt sandbox.
+const SEATBELT_READ_ROOTS: &[&str] = &[
+    "/System",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/Library",
+    "/opt/homebrew",
+    "/usr/local",
+    "/Applications",
+    "/private/etc",
+    "/private/var/select",
+    "/private/var/db/timezone",
+    "/dev",
+];
+
+/// Resolves what `sandbox-exec` actually launches.
+///
+/// `sc shell` starts the session's system shell directly, while a Claude Code session starts
+/// `claude` through it as a login shell (same as the Linux `bwrap` backend): the user's shell
+/// profile is loaded first and `exec` then hands the TTY, signals and exit code to `claude`.
+fn resolve_launch_target(spec: &SandboxSpec, shell: &str) -> (PathBuf, Vec<String>) {
+    match &spec.target {
+        SandboxTarget::Claude { resolved, args } => {
+            let argv = crate::sandbox::login_shell_claude_argv(
+                shell,
+                &resolved.real_path.to_string_lossy(),
+                args,
+            );
+            (PathBuf::from(&argv[0]), argv[1..].to_vec())
+        }
+        SandboxTarget::Shell { args } => (PathBuf::from(shell), args.clone()),
+    }
+}
 
 /// Generates a dynamic macOS Seatbelt (SBPL) profile enforcing:
 /// - Full denial of host `$HOME` (hides ~/.ssh, ~/.aws, ~/Library/Keychains, host ~/.claude, Documents)
 /// - Read/write access ONLY to `<sandbox_home>` (shared pool or isolated sandbox) and `<workspace>`
 /// - Write protection for `<workspace>/.git/hooks`
+/// - Read (or read/write) access to every configured `[[filesystem.mounts]]` host path
 /// - Zero direct outbound network; ONLY allows connecting to host Gate proxy on `localhost:<port>`
 pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String> {
+    // Seatbelt has no mount namespace: a mount is exposed at its host path, and a differing guest
+    // path is reached through a symlink created inside the writable sandbox home.
+    let mounts = spec.resolve_mounts(&spec.paths.sandbox_home)?;
+    generate_seatbelt_profile_with_mounts(spec, &mounts)
+}
+
+/// Same as [`generate_seatbelt_profile`], but with the mounts already resolved by the caller
+/// (avoids resolving — and re-warning about — `[[filesystem.mounts]]` twice per launch).
+pub fn generate_seatbelt_profile_with_mounts(
+    spec: &SandboxSpec,
+    mounts: &[ResolvedMount],
+) -> Result<String> {
     let host_home = canonical_or_raw(&spec.host_home);
     let sandbox_home = canonical_or_raw(&spec.paths.sandbox_home);
     let workspace = canonical_or_raw(&spec.workspace);
@@ -33,20 +95,7 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String> {
     // Read-only system directories
     sb.push_str(";; Read-only OS & system toolchain roots\n");
     sb.push_str("(allow file-read*\n");
-    for sys in [
-        "/System",
-        "/usr",
-        "/bin",
-        "/sbin",
-        "/Library",
-        "/opt/homebrew",
-        "/usr/local",
-        "/Applications",
-        "/private/etc",
-        "/private/var/select",
-        "/private/var/db/timezone",
-        "/dev",
-    ] {
+    for sys in SEATBELT_READ_ROOTS {
         sb.push_str(&format!("  (subpath \"{}\")\n", escape_sbpl(sys)));
     }
     sb.push_str("  (literal \"/\")\n");
@@ -79,6 +128,9 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String> {
     collect_ancestors(&sandbox_home, &mut ancestors);
     if let SandboxTarget::Claude { resolved, .. } = &spec.target {
         collect_ancestors(&canonical_or_raw(&resolved.real_path), &mut ancestors);
+    }
+    for m in mounts {
+        collect_ancestors(&canonical_or_raw(&m.host_path), &mut ancestors);
     }
     if !ancestors.is_empty() {
         sb.push_str(";; Allow stat traversal on parent directories only\n");
@@ -146,6 +198,24 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String> {
     }
     sb.push_str(")\n\n");
 
+    // 5b. Configured directory mounts (`[[filesystem.mounts]]`): read-only or read/write
+    if !mounts.is_empty() {
+        sb.push_str(";; Configured mounts (`[[filesystem.mounts]]`)\n");
+        for m in mounts {
+            let host = canonical_or_raw(&m.host_path);
+            let node = if m.host_path.is_dir() {
+                format!("(subpath \"{}\")", escape_sbpl(&host))
+            } else {
+                format!("(literal \"{}\")", escape_sbpl(&host))
+            };
+            match m.mode {
+                MountMode::Ro => sb.push_str(&format!("(allow file-read* {node})\n")),
+                MountMode::Rw => sb.push_str(&format!("(allow file-read* file-write* {node})\n")),
+            }
+        }
+        sb.push('\n');
+    }
+
     // 6. Strict Network Isolation: ZERO direct internet, ONLY Gate localhost proxy port
     sb.push_str(";; Independent network isolation: block all direct traffic, allow ONLY Gate proxy\n");
     sb.push_str("(deny network*)\n");
@@ -164,12 +234,108 @@ pub fn generate_seatbelt_profile(spec: &SandboxSpec) -> Result<String> {
     Ok(sb)
 }
 
+/// Seatbelt cannot remap paths (there is no mount namespace), so a mount whose guest path differs
+/// from its host path is bridged with a symlink inside the writable sandbox home.
+///
+/// Guest paths outside the sandbox home cannot be created without root; those mounts stay reachable
+/// at their original host path only (warned on stderr).
+fn link_mounts_into_sandbox_home(
+    sandbox_home: &Path,
+    mounts: &[ResolvedMount],
+) -> Result<()> {
+    for m in mounts {
+        if m.guest_path == m.host_path {
+            continue;
+        }
+        if !m.guest_path.starts_with(sandbox_home) {
+            eprintln!(
+                "[sandbox-claude] warning: mount `{}` -> `{}` cannot be remapped by the macOS Seatbelt backend; it stays reachable at its host path only",
+                m.host_path.display(),
+                m.guest_path.display()
+            );
+            continue;
+        }
+
+        if let Some(parent) = m.guest_path.parent() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create guest mount parent {}", parent.display())
+            })?;
+        }
+
+        match std::fs::symlink_metadata(&m.guest_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if std::fs::read_link(&m.guest_path).ok().as_deref() == Some(&m.host_path) {
+                    continue;
+                }
+                std::fs::remove_file(&m.guest_path)?;
+            }
+            Ok(_) => {
+                // Never destroy sandbox-owned data: move it aside once, then reuse the backup path.
+                let backup = m.guest_path.with_file_name(format!(
+                    "{}.sc-local",
+                    m.guest_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("entry")
+                ));
+                if backup.exists() {
+                    eprintln!(
+                        "[sandbox-claude] warning: `{}` already exists and `{}` is taken; leaving the existing entry in place (mount stays at its host path only)",
+                        m.guest_path.display(),
+                        backup.display()
+                    );
+                    continue;
+                }
+                std::fs::rename(&m.guest_path, &backup).with_context(|| {
+                    format!(
+                        "failed to move existing sandbox entry {} aside",
+                        m.guest_path.display()
+                    )
+                })?;
+                eprintln!(
+                    "[sandbox-claude] note: moved existing sandbox entry `{}` to `{}` to make room for the configured mount",
+                    m.guest_path.display(),
+                    backup.display()
+                );
+            }
+            Err(_) => {}
+        }
+
+        std::os::unix::fs::symlink(&m.host_path, &m.guest_path).with_context(|| {
+            format!(
+                "failed to link mount {} -> {}",
+                m.guest_path.display(),
+                m.host_path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 pub async fn run_seatbelt_sandbox(spec: &SandboxSpec) -> Result<i32> {
-    use anyhow::Context;
     use std::process::Stdio;
 
-    let profile = generate_seatbelt_profile(spec)?;
+    // Seatbelt has no mount namespace: bridge differing guest paths with symlinks inside the
+    // writable sandbox home, then grant read(/write) access to the host paths in the profile.
+    let toolchains = spec.resolve_toolchain_mounts(false);
+    // The sandbox PATH mirrors the host `$PATH`: entries under the host home that the profile does
+    // not expose yet become extra read-only mounts.
+    let host_path = spec.resolve_host_path(
+        &toolchains,
+        &spec.paths.sandbox_home,
+        SEATBELT_READ_ROOTS,
+        false,
+    );
+    let mut mounts = spec.resolve_mounts(&spec.paths.sandbox_home)?;
+    mounts.extend(host_path.mounts.iter().map(|m| ResolvedMount {
+        host_path: m.host_path.clone(),
+        guest_path: m.guest_path.clone(),
+        mode: MountMode::Ro,
+    }));
+    link_mounts_into_sandbox_home(&spec.paths.sandbox_home, &mounts)?;
+
+    let profile = generate_seatbelt_profile_with_mounts(spec, &mounts)?;
     let profile_path = spec
         .paths
         .run_dir
@@ -177,19 +343,21 @@ pub async fn run_seatbelt_sandbox(spec: &SandboxSpec) -> Result<i32> {
     std::fs::write(&profile_path, &profile)
         .with_context(|| format!("failed to write seatbelt profile {}", profile_path.display()))?;
 
-    let (target_bin, target_args): (PathBuf, Vec<String>) = match &spec.target {
-        SandboxTarget::Claude { resolved, args } => (resolved.real_path.clone(), args.clone()),
-        SandboxTarget::Shell { args } => (PathBuf::from("/bin/zsh"), args.clone()),
-    };
+    // Every session follows the host: the host user's login shell (fish, zsh, …) whenever the
+    // Seatbelt profile can reach it, and degrade to bash/sh otherwise.
+    let interactive_shell =
+        crate::sandbox::resolve_system_shell(&spec.config.sandbox.shell, SEATBELT_SHELL_ROOTS);
 
-    let toolchains = spec.resolve_toolchain_mounts(false);
+    let (target_bin, target_args) = resolve_launch_target(spec, &interactive_shell);
+
     let mut envs = spec.build_sanitized_env(
         &spec.paths.sandbox_home,
         "sandbox",
-        "/bin/zsh",
+        &interactive_shell,
         &toolchains,
         false,
     );
+    envs.insert("PATH".to_string(), host_path.entries.join(":"));
     if let Some(port) = spec.proxy_tcp_port {
         let (http_url, socks_url) = match &spec.proxy_token {
             Some(tok) => (
@@ -257,14 +425,15 @@ fn escape_sbpl(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
+    use crate::config::{Config, MountConfig};
     use crate::paths::GatePaths;
 
-    #[test]
-    fn seatbelt_profile_blocks_home_and_allows_only_gate_port() {
+    fn sample_seatbelt_spec(mounts: Vec<MountConfig>) -> SandboxSpec {
         let paths = GatePaths {
             data_root: PathBuf::from("/Users/alice/.local/share/sandbox-claude"),
-            sandbox_home: PathBuf::from("/Users/alice/.local/share/sandbox-claude/pools/default/home"),
+            sandbox_home: PathBuf::from(
+                "/Users/alice/.local/share/sandbox-claude/pools/default/home",
+            ),
             claude_config_dir: PathBuf::from(
                 "/Users/alice/.local/share/sandbox-claude/pools/default/home/.claude",
             ),
@@ -273,12 +442,14 @@ mod tests {
             shared_claude: true,
             scope_label: "shared:default".into(),
         };
-        let spec = SandboxSpec {
+        let mut config = Config::default();
+        config.filesystem.mounts = mounts;
+        SandboxSpec {
             workspace: PathBuf::from("/Users/alice/projects/demo"),
             host_home: PathBuf::from("/Users/alice"),
             paths,
             target: SandboxTarget::Shell { args: vec![] },
-            config: Config::default(),
+            config,
             proxy_unix_sock: None,
             proxy_tcp_port: Some(43210),
             proxy_token: Some("tok123".into()),
@@ -287,7 +458,12 @@ mod tests {
             allow_host_loopback_login: false,
             toolchains: vec![],
             device_profile: None,
-        };
+        }
+    }
+
+    #[test]
+    fn seatbelt_profile_blocks_home_and_allows_only_gate_port() {
+        let spec = sample_seatbelt_spec(Vec::new());
 
         let sb = generate_seatbelt_profile(&spec).unwrap();
         assert!(sb.contains("(deny file-read* file-write* (subpath \"/Users/alice\"))"));
@@ -296,5 +472,103 @@ mod tests {
         assert!(sb.contains("(deny network*)"));
         assert!(sb.contains("(allow network-outbound (remote ip \"localhost:43210\"))"));
         assert!(sb.contains("com.apple.SecurityServer"));
+    }
+
+    #[test]
+    fn seatbelt_profile_grants_configured_mounts_with_their_mode() {
+        let root = std::env::temp_dir().join(format!("sc-seatbelt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ro = root.join("ro-data");
+        let rw = root.join("rw-data");
+        std::fs::create_dir_all(&ro).unwrap();
+        std::fs::create_dir_all(&rw).unwrap();
+
+        let spec = sample_seatbelt_spec(vec![
+            MountConfig {
+                enabled: true,
+                host: ro.to_string_lossy().into_owned(),
+                guest: "~/.config".into(),
+                mode: MountMode::Ro,
+            },
+            MountConfig {
+                enabled: true,
+                host: rw.to_string_lossy().into_owned(),
+                guest: String::new(),
+                mode: MountMode::Rw,
+            },
+        ]);
+
+        let sb = generate_seatbelt_profile(&spec).unwrap();
+        let ro_canon = canonical_or_raw(&ro);
+        let rw_canon = canonical_or_raw(&rw);
+        assert!(
+            sb.contains(&format!("(allow file-read* (subpath \"{}\"))", ro_canon)),
+            "profile:\n{sb}"
+        );
+        assert!(
+            sb.contains(&format!(
+                "(allow file-read* file-write* (subpath \"{}\"))",
+                rw_canon
+            )),
+            "profile:\n{sb}"
+        );
+        // Mount rules must come after the blanket host-home deny so they take effect
+        let deny_idx = sb
+            .find("(deny file-read* file-write* (subpath \"/Users/alice\"))")
+            .unwrap();
+        let mount_idx = sb.find(";; Configured mounts").unwrap();
+        assert!(deny_idx < mount_idx);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claude_sessions_start_through_the_system_login_shell() {
+        let mut spec = sample_seatbelt_spec(Vec::new());
+        spec.target = SandboxTarget::Claude {
+            resolved: crate::claude_bin::ResolvedClaude {
+                original_path: PathBuf::from("/Users/alice/.local/bin/claude"),
+                real_path: PathBuf::from("/Users/alice/.local/share/claude/versions/2.1.0"),
+                extra_ro_dirs: vec![],
+            },
+            args: vec!["--resume".into(), "it's here".into()],
+        };
+
+        // The shell — not claude — is what `sandbox-exec` launches; `exec` then replaces it.
+        let (bin, args) = resolve_launch_target(&spec, "/bin/zsh");
+        assert_eq!(bin, PathBuf::from("/bin/zsh"));
+        assert_eq!(
+            args,
+            vec![
+                "-l".to_string(),
+                "-c".to_string(),
+                "exec '/Users/alice/.local/share/claude/versions/2.1.0' '--resume' 'it'\\''s here'"
+                    .to_string(),
+            ]
+        );
+
+        // `sc shell` still starts the system shell directly with its own arguments.
+        let mut shell_spec = sample_seatbelt_spec(Vec::new());
+        shell_spec.target = SandboxTarget::Shell {
+            args: vec!["-c".into(), "ls".into()],
+        };
+        let (bin, args) = resolve_launch_target(&shell_spec, "/bin/zsh");
+        assert_eq!(bin, PathBuf::from("/bin/zsh"));
+        assert_eq!(args, vec!["-c".to_string(), "ls".to_string()]);
+    }
+
+    #[test]
+    fn shell_roots_are_readable_in_the_generated_profile() {
+        let spec = sample_seatbelt_spec(Vec::new());
+        let sb = generate_seatbelt_profile(&spec).unwrap();
+        for root in SEATBELT_READ_ROOTS {
+            assert!(
+                sb.contains(&format!("(subpath \"{root}\")")),
+                "profile does not grant read on {root}:\n{sb}"
+            );
+        }
+        // A login shell must live inside a root the profile actually exposes.
+        for root in SEATBELT_SHELL_ROOTS {
+            assert!(SEATBELT_READ_ROOTS.contains(root), "{root}");
+        }
     }
 }

@@ -21,8 +21,8 @@ use clap::Parser;
 use claude_bin::{resolve_claude_binary, which_in_path};
 use cli::{AccountAction, Cli, Command, NetAction, RunOpts};
 use config::{
-    AccountPromptMode, Config, SandboxNetStack, SidecarEngine, load_config, proxies_dir,
-    save_config, write_default_config,
+    AccountPromptMode, Config, MacOsBackend, SandboxNetStack, SidecarEngine, load_config,
+    proxies_dir, save_config, write_default_config,
 };
 use control::{
     ControlRequest, SessionMeta, count_active_shared_clients, list_active_session_sockets,
@@ -38,9 +38,8 @@ use proxy::{ProxyPolicy, SharedPolicy, start_tcp_proxy, start_unix_proxy};
 use rand::Rng;
 use sandbox::{SandboxSpec, SandboxTarget, run_sandbox};
 use sidecar::{
-    detect_sidecar_engine, discover_installed_engines, expand_tilde,
-    import_proxy_config_to_config_dir, list_stored_proxy_configs, resolve_proxy_config_file,
-    resolve_sidecar_binary, start_sidecar,
+    detect_sidecar_engine, discover_installed_engines, import_proxy_config_to_config_dir,
+    list_stored_proxy_configs, resolve_proxy_config_file, resolve_sidecar_binary, start_sidecar,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -248,22 +247,9 @@ async fn real_main(cli: Cli) -> Result<i32> {
     match cli.command {
         Some(Command::Use {
             target,
-            tun,
-            no_tun,
             engine,
             bin,
-        }) => {
-            run_use_command(
-                &mut cfg,
-                &cfg_path,
-                target,
-                tun,
-                no_tun,
-                engine.map(Into::into),
-                bin,
-            )
-            .await
-        }
+        }) => run_use_command(&mut cfg, &cfg_path, target, engine.map(Into::into), bin).await,
         Some(Command::Install { dir }) => run_install_command(dir),
         Some(Command::Init { force }) => {
             let written_examples = write_default_config(&cfg_path, force)?;
@@ -290,49 +276,23 @@ async fn real_main(cli: Cli) -> Result<i32> {
             killswitch,
             lines,
             no_follow,
-            follow: _,
         }) => run_logs(blocked, killswitch, lines, !no_follow).await,
         Some(Command::Net { action }) => run_net_command(&cfg, &cfg_path, action).await,
         Some(Command::InternalNetDaemon) => {
-            let workspace = resolve_workspace(None).unwrap_or_else(|_| PathBuf::from("/"));
+            let workspace = resolve_workspace().unwrap_or_else(|_| PathBuf::from("/"));
             let paths = GatePaths::resolve(cfg.claude.shared, &cfg.claude.pool, None, &workspace)?;
             paths.ensure_layout(cfg.claude.disable_nested_sandbox)?;
             run_net_daemon_forever(cfg, cfg_path, paths).await
         }
         Some(Command::Login {
             account,
-            account_flag,
             set_default,
-            shared_claude,
-            no_shared_claude,
-            sandbox,
-            proxy,
-            upstream,
-            bind_interface,
-            tun,
-            no_tun,
-            sidecar_engine,
-            sidecar_config,
-            sidecar_bin,
             browser_callback,
         }) => {
             let opts = RunOpts {
-                net: None,
-                proxy,
-                upstream,
-                bind_interface,
-                tun,
-                no_tun,
-                sidecar_engine,
-                sidecar_config,
-                sidecar_bin,
-                shared_claude,
-                no_shared_claude,
-                account: account.or(account_flag),
+                proxy: None,
+                account,
                 pick_account: false,
-                sandbox,
-                no_killswitch: false,
-                workspace: None,
                 claude_args: vec!["auth".into(), "login".into()],
             };
             run_login_command(cfg, &cfg_path, opts, set_default, browser_callback).await
@@ -345,8 +305,8 @@ async fn real_main(cli: Cli) -> Result<i32> {
             if !resolve_startup_account(&mut cfg, &opts, &default_account, true)? {
                 return Ok(0);
             }
-            let workspace = resolve_workspace(opts.workspace.as_deref())?;
-            let paths = resolve_gate_paths(&cfg, &opts, &workspace)?;
+            let workspace = resolve_workspace()?;
+            let paths = resolve_gate_paths(&cfg, &workspace)?;
             paths.ensure_layout(cfg.claude.disable_nested_sandbox)?;
 
             let active_account = cfg.claude.pool.clone();
@@ -397,8 +357,8 @@ async fn real_main(cli: Cli) -> Result<i32> {
             if !resolve_startup_account(&mut cfg, &opts, &default_account, false)? {
                 return Ok(0);
             }
-            let workspace = resolve_workspace(opts.workspace.as_deref())?;
-            let paths = resolve_gate_paths(&cfg, &opts, &workspace)?;
+            let workspace = resolve_workspace()?;
+            let paths = resolve_gate_paths(&cfg, &workspace)?;
             paths.ensure_layout(cfg.claude.disable_nested_sandbox)?;
 
             let active_account = cfg.claude.pool.clone();
@@ -412,7 +372,7 @@ async fn real_main(cli: Cli) -> Result<i32> {
                 None
             };
 
-            let resolved = resolve_claude_binary(cfg.claude.binary.as_deref())?;
+            let resolved = resolve_claude_for_session(&cfg)?;
             let code = run_sandboxed_session(
                 cfg,
                 &cfg_path,
@@ -441,16 +401,44 @@ async fn real_main(cli: Cli) -> Result<i32> {
 }
 
 fn has_session_net_override(opts: &RunOpts) -> bool {
-    opts.net.is_some()
-        || opts.proxy.is_some()
-        || opts.upstream.is_some()
-        || opts.bind_interface.is_some()
-        || opts.tun
-        || opts.no_tun
-        || opts.sidecar_engine.is_some()
-        || opts.sidecar_config.is_some()
-        || opts.sidecar_bin.is_some()
-        || opts.no_killswitch
+    opts.proxy.is_some()
+}
+
+/// Flags that used to exist but are now `config.toml`-only. They are no longer parsed, so on the
+/// launch path they fall through to `claude` verbatim; warn so it is obvious where to configure
+/// them instead of wondering why `claude` rejects the option.
+const REMOVED_CONFIG_ONLY_FLAGS: &[&str] = &[
+    "--net",
+    "--upstream",
+    "--bind-interface",
+    "--tun",
+    "--no-tun",
+    "--sidecar-engine",
+    "--sidecar-config",
+    "--sidecar-bin",
+    "--shared-claude",
+    "--no-shared-claude",
+    "--isolated-claude",
+    "--no-killswitch",
+    "--macos-backend",
+    "--locale",
+    "--lang",
+    "--timezone",
+    "--tz",
+    "--sandbox",
+    "--workspace",
+    "--claude-pool",
+];
+
+fn warn_removed_flags_forwarded_to_claude(claude_args: &[String]) {
+    for arg in claude_args {
+        let name = arg.split('=').next().unwrap_or(arg.as_str());
+        if REMOVED_CONFIG_ONLY_FLAGS.contains(&name) {
+            eprintln!(
+                "[sandbox-claude] Warning: `{name}` is no longer a sandbox-claude flag; configure it in ~/.config/sandbox-claude/config.toml instead (forwarding it to `claude` as-is)."
+            );
+        }
+    }
 }
 
 fn apply_run_overrides(cfg: &mut Config, cfg_path: &std::path::Path, opts: &RunOpts) -> Result<()> {
@@ -459,66 +447,28 @@ fn apply_run_overrides(cfg: &mut Config, cfg_path: &std::path::Path, opts: &RunO
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    if let Some(m) = opts.net {
-        cfg.network.mode = m.into();
-    }
+    warn_removed_flags_forwarded_to_claude(&opts.claude_args);
+
     if let Some(p) = &opts.proxy {
-        apply_proxy_shortcut(
-            cfg,
-            &cfg_dir,
-            p,
-            opts.sidecar_engine.map(Into::into),
-            opts.sidecar_bin.as_deref(),
-            false,
-        )?;
-    }
-    if let Some(u) = &opts.upstream {
-        cfg.network.sidecar.enabled = false;
-        cfg.network.upstream = u.clone();
-    }
-    if let Some(iface) = &opts.bind_interface {
-        cfg.network.bind_interface = iface.clone();
-    }
-    if opts.tun {
-        cfg.network.stack = SandboxNetStack::Tun;
-    } else if opts.no_tun {
-        cfg.network.stack = SandboxNetStack::Proxy;
-    }
-    if opts.proxy.is_none() {
-        if let Some(engine) = opts.sidecar_engine {
-            cfg.network.sidecar.enabled = true;
-            cfg.network.sidecar.engine = engine.into();
-        }
-        if let Some(sc_cfg) = &opts.sidecar_config {
-            let expanded = expand_tilde(&sc_cfg.to_string_lossy());
-            let canonical = std::fs::canonicalize(&expanded).unwrap_or(expanded);
-            if opts.sidecar_engine.is_none() && canonical.is_file() {
-                if let Ok(raw) = std::fs::read_to_string(&canonical) {
-                    if let Ok(detected) = detect_sidecar_engine(&canonical, &raw) {
-                        cfg.network.sidecar.engine = detected;
-                    }
-                }
-            }
-            cfg.network.sidecar.enabled = true;
-            cfg.network.sidecar.config = canonical.to_string_lossy().into_owned();
-        }
-        if let Some(sc_bin) = &opts.sidecar_bin {
-            cfg.network.sidecar.binary = sc_bin.to_string_lossy().into_owned();
-        }
-    }
-    if opts.shared_claude {
-        cfg.claude.shared = true;
-    } else if opts.no_shared_claude {
-        cfg.claude.shared = false;
+        apply_proxy_shortcut(cfg, &cfg_dir, p, None, None, false)?;
     }
     if let Some(account_name) = &opts.account {
         cfg.claude.shared = true;
         cfg.claude.pool = paths::sanitize_name(account_name);
     }
-    if opts.no_killswitch {
-        cfg.network.killswitch.enabled = false;
-    }
+    cfg.validate_sandbox_locale_timezone()?;
     Ok(())
+}
+
+fn resolve_claude_for_session(cfg: &Config) -> Result<claude_bin::ResolvedClaude> {
+    if cfg!(target_os = "macos") && cfg.macos.backend == MacOsBackend::Microvm {
+        return Ok(claude_bin::ResolvedClaude {
+            original_path: PathBuf::from("claude"),
+            real_path: PathBuf::from("claude"),
+            extra_ro_dirs: Vec::new(),
+        });
+    }
+    resolve_claude_binary(cfg.claude.binary.as_deref())
 }
 
 fn reconcile_and_report_post_session_auth(
@@ -601,7 +551,7 @@ async fn run_login_command(
     let explicit_account_given = opts.account.is_some();
     apply_run_overrides(&mut cfg, cfg_path, &opts)?;
     let chosen_account = paths::sanitize_name(&cfg.claude.pool);
-    let workspace = resolve_workspace(opts.workspace.as_deref())?;
+    let workspace = resolve_workspace()?;
     let root = data_root()?;
 
     // When `sc login` is invoked WITHOUT an explicit account name and the current default
@@ -625,7 +575,7 @@ async fn run_login_command(
         let (p, sroot) = GatePaths::for_staging_login(std::process::id())?;
         (p, Some(sroot))
     } else {
-        let p = resolve_gate_paths(&cfg, &opts, &workspace)?;
+        let p = resolve_gate_paths(&cfg, &workspace)?;
         (p, None)
     };
     paths.ensure_layout(cfg.claude.disable_nested_sandbox)?;
@@ -649,7 +599,7 @@ async fn run_login_command(
             "[sandbox-claude] Using native code-paste OAuth flow inside strict network sandbox (pass --browser-callback to allow localhost redirect)."
         );
     }
-    let resolved = resolve_claude_binary(cfg.claude.binary.as_deref())?;
+    let resolved = resolve_claude_for_session(&cfg)?;
     let is_shared = cfg.claude.shared;
     let code = run_sandboxed_session(
         cfg,
@@ -924,23 +874,12 @@ async fn run_account_command(
             set_default,
             browser_callback,
         } => {
+            // `sc account` always manages the shared account pool, regardless of `[claude] shared`.
+            cfg.claude.shared = true;
             let opts = RunOpts {
-                net: None,
                 proxy: None,
-                upstream: None,
-                bind_interface: None,
-                tun: false,
-                no_tun: false,
-                sidecar_engine: None,
-                sidecar_config: None,
-                sidecar_bin: None,
-                shared_claude: true,
-                no_shared_claude: false,
                 account: name,
                 pick_account: false,
-                sandbox: None,
-                no_killswitch: false,
-                workspace: None,
                 claude_args: vec!["auth".into(), "login".into()],
             };
             run_login_command(cfg, cfg_path, opts, set_default, browser_callback).await
@@ -1006,6 +945,8 @@ async fn run_account_command(
             );
             println!("  machine-id:    {}", profile.machine_id);
             println!("  boot-id:       {}", profile.boot_id);
+            println!("  hardware uuid: {}", profile.hardware_uuid);
+            println!("  mac address:   {}", profile.mac_address);
             println!("  rootfs uuid:   {}", profile.root_fs_uuid);
             println!("  cpu:           {} ({} cores)", profile.cpu_model, profile.cpu_cores);
             println!(
@@ -1082,8 +1023,6 @@ async fn run_use_command(
     cfg: &mut Config,
     cfg_path: &std::path::Path,
     target: Option<String>,
-    tun: bool,
-    no_tun: bool,
     engine: Option<SidecarEngine>,
     bin: Option<PathBuf>,
 ) -> Result<i32> {
@@ -1091,8 +1030,7 @@ async fn run_use_command(
         .parent()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    let is_read_only =
-        target.is_none() && !tun && !no_tun && engine.is_none() && bin.is_none();
+    let is_read_only = target.is_none() && engine.is_none() && bin.is_none();
 
     if !is_read_only {
         if let Some(t) = &target {
@@ -1106,12 +1044,8 @@ async fn run_use_command(
                 cfg.network.sidecar.binary = b.to_string_lossy().into_owned();
             }
         }
-        if tun {
-            cfg.network.stack = SandboxNetStack::Tun;
-        } else if no_tun {
-            cfg.network.stack = SandboxNetStack::Proxy;
-        } else if cfg.network.has_configured_egress() {
-            // Default to TUN stack whenever a proxy/egress is configured via `sc use`
+        if cfg.network.has_configured_egress() {
+            // `sc use` always provisions the TUN stack: launching is fail-closed on `stack = "tun"`.
             cfg.network.stack = SandboxNetStack::Tun;
         }
         save_config(cfg_path, cfg)?;
@@ -1237,24 +1171,12 @@ fn run_install_command(custom_dir: Option<PathBuf>) -> Result<i32> {
     Ok(0)
 }
 
-fn resolve_workspace(explicit: Option<&std::path::Path>) -> Result<PathBuf> {
-    match explicit {
-        Some(p) => Ok(p.to_path_buf()),
-        None => std::env::current_dir().context("failed to get current working directory"),
-    }
+fn resolve_workspace() -> Result<PathBuf> {
+    std::env::current_dir().context("failed to get current working directory")
 }
 
-fn resolve_gate_paths(
-    cfg: &Config,
-    opts: &RunOpts,
-    workspace: &std::path::Path,
-) -> Result<GatePaths> {
-    GatePaths::resolve(
-        cfg.claude.shared,
-        &cfg.claude.pool,
-        opts.sandbox.as_deref(),
-        workspace,
-    )
+fn resolve_gate_paths(cfg: &Config, workspace: &std::path::Path) -> Result<GatePaths> {
+    GatePaths::resolve(cfg.claude.shared, &cfg.claude.pool, None, workspace)
 }
 
 async fn run_sandboxed_session(
@@ -1392,7 +1314,7 @@ async fn run_sandboxed_session(
         return run_sandbox(&spec).await;
     }
 
-    // Standalone per-session path (used when one-off `--proxy`/`--tun`/etc. override is passed or `shared_egress = false`)
+    // Standalone per-session path (used when a one-off `--proxy` override is passed or `shared_egress = false`)
     if cfg.network.stack == SandboxNetStack::Tun && !cfg!(target_os = "linux") {
         eprintln!(
             "[sandbox-claude] note: rootless in-sandbox tun0 requires Linux network namespaces; using macOS isolated dual-protocol Gate proxy (HTTP + SOCKS5) with independent egress."
@@ -2291,6 +2213,52 @@ async fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<i32> {
             "isolated per-sandbox".into()
         }
     );
+    let mut ok = true;
+
+    // Sandbox language & timezone (independent of `[privacy]`; resolved for the active backend)
+    let locale = cfg.effective_sandbox_locale_for_backend();
+    let timezone = cfg.effective_sandbox_timezone_for_backend();
+    match cfg.validate_sandbox_locale_timezone() {
+        Ok(()) => {
+            let locale_note = match sandbox::host_locale_available(&locale) {
+                Some(true) => " (available on host)",
+                Some(false) => {
+                    " (NOT available on host: programs fall back to C/POSIX; on Linux run `locale-gen <locale>`, on macOS pick a name from `locale -a`)"
+                }
+                None => "",
+            };
+            println!(
+                "Sandbox locale:    {} (source: {})",
+                if locale.is_empty() {
+                    "inherit host".to_string()
+                } else {
+                    format!("{}{}", locale, locale_note)
+                },
+                cfg.sandbox_locale_source(),
+            );
+            let tz_note = match sandbox::host_timezone_available(&timezone) {
+                Some(true) => " (zoneinfo found on host)",
+                Some(false) => {
+                    " (NOT found in host zoneinfo: only the `TZ` env var is set, `/etc/localtime` is left untouched)"
+                }
+                None => "",
+            };
+            println!(
+                "Sandbox timezone:  {} (source: {})",
+                if timezone.is_empty() {
+                    "inherit host".to_string()
+                } else {
+                    format!("{}{}", timezone, tz_note)
+                },
+                cfg.sandbox_timezone_source(),
+            );
+        }
+        Err(e) => {
+            ok = false;
+            println!("Sandbox locale/tz: INVALID ({:#})", e);
+        }
+    }
+
     if let Ok(root) = data_root() {
         if let Ok(accounts) = account::list_accounts(&root, &cfg.claude.pool) {
             if !accounts.is_empty() {
@@ -2304,9 +2272,35 @@ async fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<i32> {
                 println!("Claude accounts:   {}", summary.join(", "));
             }
         }
+        if let Some(home) = dirs::home_dir() {
+            // Guest paths are only shown for diagnostics here, so a placeholder guest home is enough.
+            match sandbox::resolve_mounts_for(
+                &cfg.filesystem.mounts,
+                &home,
+                std::path::Path::new("/home/sandbox"),
+                &root,
+            ) {
+                Ok(mounts) if mounts.is_empty() => {
+                    println!("Dir mounts:        none (`[[filesystem.mounts]]` is empty or all disabled)");
+                }
+                Ok(mounts) => {
+                    println!("Dir mounts:        {} active", mounts.len());
+                    for m in &mounts {
+                        println!(
+                            "                   [{}] {} -> {}",
+                            m.mode,
+                            m.host_path.display(),
+                            m.guest_path.display()
+                        );
+                    }
+                }
+                Err(e) => {
+                    println!("Dir mounts:        INVALID ({:#})", e);
+                    ok = false;
+                }
+            }
+        }
     }
-
-    let mut ok = true;
 
     #[cfg(target_os = "linux")]
     {
@@ -2318,26 +2312,16 @@ async fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<i32> {
             }
         }
         println!(
-            "Device privacy:    {} (os_id={}, hw_proc={}, hide_markers={}, virtual_ws={}, tz={}, locale={})",
+            "Device privacy:    {} (os_id={}, hw_proc={}, hide_markers={}, virtual_ws={})",
             if cfg.privacy.enabled { "ENABLED" } else { "disabled" },
             cfg.privacy.mask_os_identity,
             cfg.privacy.mask_hardware_info,
             cfg.privacy.hide_sandbox_markers,
             cfg.privacy.virtual_workspace,
-            if cfg.privacy.timezone.is_empty() {
-                "inherit"
-            } else {
-                &cfg.privacy.timezone
-            },
-            if cfg.privacy.locale.is_empty() {
-                "inherit"
-            } else {
-                &cfg.privacy.locale
-            },
         );
         let tun_dev = std::path::Path::new("/dev/net/tun");
         if tun_dev.exists() {
-            println!("Rootless TUN dev:  OK (/dev/net/tun available for `--tun` virtual NIC mode)");
+            println!("Rootless TUN dev:  OK (/dev/net/tun available for the `tun` virtual NIC stack)");
         } else {
             println!("Rootless TUN dev:  UNAVAILABLE (/dev/net/tun not found; `proxy` stack still works)");
         }
@@ -2345,26 +2329,70 @@ async fn run_doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<i32> {
 
     #[cfg(target_os = "macos")]
     {
-        let sb = std::path::Path::new("/usr/bin/sandbox-exec");
-        if sb.exists() {
-            println!("Sandbox backend:   OK (macOS Seatbelt /usr/bin/sandbox-exec)");
-        } else {
-            ok = false;
-            println!("Sandbox backend:   MISSING (/usr/bin/sandbox-exec not found)");
+        match cfg.macos.backend {
+            MacOsBackend::Seatbelt => {
+                let sb = std::path::Path::new("/usr/bin/sandbox-exec");
+                if sb.exists() {
+                    println!("Sandbox backend:   OK (macOS Seatbelt /usr/bin/sandbox-exec)");
+                } else {
+                    ok = false;
+                    println!("Sandbox backend:   MISSING (/usr/bin/sandbox-exec not found)");
+                }
+            }
+            MacOsBackend::Microvm => {
+                match sandbox::macos_vm::resolve_microvm_binary(&cfg.macos.microvm) {
+                    Ok(bin) => println!(
+                        "Sandbox backend:   OK (macOS Apple Virtualization.framework MicroVM via `{}` at {})",
+                        cfg.macos.microvm.engine,
+                        bin.display()
+                    ),
+                    Err(e) => {
+                        ok = false;
+                        println!("Sandbox backend:   MISSING ({})", e);
+                    }
+                }
+                println!(
+                    "MicroVM hardware:  cpus={}, mem={}MiB, disk={}GiB, mac={}, isolate_net={}, rosetta={}",
+                    if cfg.macos.microvm.cpus == 0 {
+                        "auto".to_string()
+                    } else {
+                        cfg.macos.microvm.cpus.to_string()
+                    },
+                    if cfg.macos.microvm.memory_mib == 0 {
+                        "auto".to_string()
+                    } else {
+                        cfg.macos.microvm.memory_mib.to_string()
+                    },
+                    cfg.macos.microvm.disk_gib,
+                    if cfg.macos.microvm.mac_address.trim().is_empty() {
+                        "auto(per-account)"
+                    } else {
+                        cfg.macos.microvm.mac_address.trim()
+                    },
+                    cfg.macos.microvm.isolate_network,
+                    cfg.macos.microvm.rosetta,
+                );
+            }
         }
     }
 
-    match resolve_claude_binary(cfg.claude.binary.as_deref()) {
-        Ok(res) => {
-            println!(
-                "Claude binary:     OK ({} -> {})",
-                res.original_path.display(),
-                res.real_path.display()
-            );
-        }
-        Err(e) => {
-            ok = false;
-            println!("Claude binary:     MISSING ({})", e);
+    if cfg!(target_os = "macos") && cfg.macos.backend == MacOsBackend::Microvm {
+        println!(
+            "Claude binary:     GUEST-MANAGED (runs Linux `claude` inside Apple Virtualization.framework MicroVM)"
+        );
+    } else {
+        match resolve_claude_binary(cfg.claude.binary.as_deref()) {
+            Ok(res) => {
+                println!(
+                    "Claude binary:     OK ({} -> {})",
+                    res.original_path.display(),
+                    res.real_path.display()
+                );
+            }
+            Err(e) => {
+                ok = false;
+                println!("Claude binary:     MISSING ({})", e);
+            }
         }
     }
 

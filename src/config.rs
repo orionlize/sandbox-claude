@@ -9,7 +9,10 @@ pub struct Config {
     pub claude: ClaudeConfig,
     pub network: NetworkConfig,
     pub filesystem: FilesystemConfig,
+    pub sandbox: SandboxConfig,
     pub privacy: PrivacyConfig,
+    /// macOS-only settings (ignored on Linux).
+    pub macos: MacOsConfig,
     pub env: EnvConfig,
 }
 
@@ -231,13 +234,107 @@ pub struct KillSwitchConfig {
     pub cooldown_sec: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MountMode {
+    /// Read-only bind: the sandbox can read the host path but never modify it.
+    Ro,
+    /// Read-write bind: sandbox writes land directly on the host path (escape risk, opt-in only).
+    Rw,
+}
+
+impl std::fmt::Display for MountMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MountMode::Ro => write!(f, "ro"),
+            MountMode::Rw => write!(f, "rw"),
+        }
+    }
+}
+
+/// One `[[filesystem.mounts]]` entry: a host path exposed inside the sandbox at a chosen guest path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MountConfig {
+    /// Keep the entry in the config but skip it on launch (`false`).
+    pub enabled: bool,
+    /// Host path. Supports `~` (host home) and `$VAR` / `${VAR}` (host environment).
+    pub host: String,
+    /// Guest path inside the sandbox. Supports `~` (sandbox home); empty = same path as `host`.
+    pub guest: String,
+    /// `ro` (default) or `rw`.
+    pub mode: MountMode,
+}
+
+impl Default for MountConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            host: String::new(),
+            guest: String::new(),
+            mode: MountMode::Ro,
+        }
+    }
+}
+
+/// Default mounts: none. The sandbox exposes no host directory until the user adds
+/// `[[filesystem.mounts]]` entries; `sc init` / `sc use` write commented examples into
+/// `config.toml`.
+pub fn default_mounts() -> Vec<MountConfig> {
+    Vec::new()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FilesystemConfig {
     pub protect_git_hooks: bool,
+    /// Legacy: extra read-only host paths mounted at the identical guest path.
+    /// Superseded by `mounts`, which can also pick a guest path and `rw` mode.
     pub extra_ro_binds: Vec<String>,
     pub deny_workspace_paths: Vec<String>,
     pub auto_mount_toolchains: bool,
+    /// Host directories/files mounted into the sandbox (`[[filesystem.mounts]]`).
+    /// Empty by default: nothing is exposed until the user adds entries (commented examples are
+    /// written into `config.toml` by `sc init`).
+    pub mounts: Vec<MountConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SandboxConfig {
+    /// System shell every sandbox session runs under.
+    ///
+    /// `"auto"` (default) uses the host user's login shell (e.g. `/usr/bin/fish`) so the
+    /// sandbox session behaves exactly like the host. When that shell is not reachable inside
+    /// the sandbox (it lives outside the read-only system roots the sandbox exposes), the
+    /// sandbox falls back to `/bin/bash` and then `/bin/sh`.
+    /// Set an explicit absolute path (e.g. `"/bin/zsh"`) to force a specific shell.
+    ///
+    /// `sc shell` starts it directly; a Claude Code session starts `claude` through it as a
+    /// login shell and advertises it through `$SHELL` and the spoofed `/etc/passwd`.
+    pub shell: String,
+
+    /// Locale injected inside the sandbox (`LANG` / `LC_ALL` / `LC_CTYPE`).
+    ///
+    /// - `None` (key absent from `config.toml`): inherit the host locale (macOS MicroVM guests,
+    ///   which have no host to inherit from, use `C.UTF-8`).
+    /// - `Some("")`: inherit the host locale (same as absent).
+    /// - `Some("zh_CN.UTF-8")`: full locale name; shorthands such as `zh-CN`, `zh_CN` or `en`
+    ///   are normalized (`zh_CN.UTF-8`, `en_US.UTF-8`).
+    ///
+    /// Independent of `[privacy] enabled` and applied on every backend (Linux bwrap, macOS
+    /// Seatbelt, macOS MicroVM).
+    pub locale: Option<String>,
+
+    /// Timezone injected inside the sandbox (`TZ`, plus `/etc/localtime` + `/etc/timezone` on Linux).
+    ///
+    /// - `None` (key absent from `config.toml`): inherit the host timezone (macOS MicroVM guests
+    ///   use `UTC`).
+    /// - `Some("")`: inherit the host timezone (same as absent).
+    /// - `Some("Asia/Shanghai")`: any IANA zone name available in the host zoneinfo database.
+    ///
+    /// Independent of `[privacy] enabled` and applied on every backend.
+    pub timezone: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,12 +354,94 @@ pub struct PrivacyConfig {
     /// Map current workspace to `/workspace/<repo_name>` and remap `$HOME` toolchains under
     /// `/var/local/toolchains/` so real host username never appears in `PWD` or `PATH`.
     pub virtual_workspace: bool,
-    /// Fixed timezone injected inside Linux sandbox (`TZ` + `/etc/localtime` override, e.g. "UTC").
-    /// Set to `""` to inherit host timezone.
+    /// Deprecated no-op: superseded by `[sandbox] timezone`. Kept only so old
+    /// config files keep parsing; it no longer affects any backend.
     pub timezone: String,
-    /// Fixed locale injected inside Linux sandbox (`LANG` / `LC_ALL` / `LC_CTYPE`, e.g. "C.UTF-8").
-    /// Set to `""` to inherit host locale.
+    /// Deprecated no-op: superseded by `[sandbox] locale`. Kept only so old
+    /// config files keep parsing; it no longer affects any backend.
     pub locale: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MacOsBackend {
+    /// Lightweight native macOS `/usr/bin/sandbox-exec` (Seatbelt SBPL).
+    Seatbelt,
+    /// Apple `Virtualization.framework` Linux MicroVM for hardware-level fingerprint customization.
+    Microvm,
+}
+
+impl std::fmt::Display for MacOsBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MacOsBackend::Seatbelt => write!(f, "seatbelt"),
+            MacOsBackend::Microvm => write!(f, "microvm"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MacOsMicroVmEngine {
+    /// Lima (`limactl`) configured with Apple Virtualization.framework (`vmType: "vz"` + `virtiofs`).
+    Lima,
+    /// Direct `vfkit` CLI wrapping Apple Virtualization.framework (custom kernel/initrd/rootfs + vsock).
+    Vfkit,
+}
+
+impl std::fmt::Display for MacOsMicroVmEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MacOsMicroVmEngine::Lima => write!(f, "lima"),
+            MacOsMicroVmEngine::Vfkit => write!(f, "vfkit"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MacOsConfig {
+    /// macOS sandbox backend (`seatbelt` | `microvm`). Only takes effect on macOS; ignored on Linux.
+    pub backend: MacOsBackend,
+    pub microvm: MacOsMicroVmConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MacOsMicroVmConfig {
+    /// Apple Virtualization.framework runner engine: "lima" (vmType: vz) | "vfkit".
+    pub engine: MacOsMicroVmEngine,
+    /// Optional explicit binary path (`limactl` or `vfkit`; searches PATH when empty).
+    pub binary: String,
+    /// Virtual CPU core count (0 = derive from per-account `device-profile.json`, clamped 2..=8).
+    pub cpus: u32,
+    /// Virtual memory size in MiB (0 = derive from per-account `device-profile.json`, clamped 2048..=8192).
+    pub memory_mib: u64,
+    /// Virtual root disk size in GiB (Lima `vz` engine).
+    pub disk_gib: u32,
+    /// Custom virtual NIC MAC address (e.g. "52:54:00:aa:bb:cc").
+    /// Empty = auto-generated & persisted per account in `device-profile.json`.
+    pub mac_address: String,
+    /// Custom guest hostname override (empty = use per-account `device-profile.json`).
+    pub hostname: String,
+    /// Custom 32-hex `/etc/machine-id` override (empty = use per-account `device-profile.json`).
+    pub machine_id: String,
+    /// Optional custom guest Linux cloud image URL or local path (Lima `vz`; empty = Ubuntu 24.04 LTS).
+    pub image: String,
+    /// Enforce strict Fail-Closed firewall inside MicroVM so guest user UID 1000 cannot bypass Gate via vzNAT.
+    pub isolate_network: bool,
+    /// Enable Apple Rosetta 2 x86_64 translation inside arm64 Linux MicroVM (Lima `vz` on Apple Silicon).
+    pub rosetta: bool,
+    /// `vfkit`-only: path to Linux kernel image (`vmlinuz`) for direct boot (empty = EFI boot).
+    pub kernel: String,
+    /// `vfkit`-only: path to Linux initrd image (`initrd.img`).
+    pub initrd: String,
+    /// `vfkit`-only: path to Linux rootfs disk image (`.img` / `.raw`).
+    pub rootfs: String,
+    /// `vfkit`-only: `virtio-vsock` port bridged to host Gate Unix socket.
+    pub vsock_port: u32,
+    /// `vfkit`-only: attach `virtio-net,nat,mac=...` (false = air-gapped vsock-only mode).
+    pub attach_virtio_net: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,7 +456,9 @@ impl Default for Config {
             claude: ClaudeConfig::default(),
             network: NetworkConfig::default(),
             filesystem: FilesystemConfig::default(),
+            sandbox: SandboxConfig::default(),
             privacy: PrivacyConfig::default(),
+            macos: MacOsConfig::default(),
             env: EnvConfig::default(),
         }
     }
@@ -378,6 +559,7 @@ impl Default for FilesystemConfig {
             extra_ro_binds: Vec::new(),
             deny_workspace_paths: Vec::new(),
             auto_mount_toolchains: true,
+            mounts: default_mounts(),
         }
     }
 }
@@ -396,11 +578,320 @@ impl Default for PrivacyConfig {
     }
 }
 
+impl Default for MacOsConfig {
+    fn default() -> Self {
+        Self {
+            backend: MacOsBackend::Seatbelt,
+            microvm: MacOsMicroVmConfig::default(),
+        }
+    }
+}
+
+impl Default for MacOsMicroVmConfig {
+    fn default() -> Self {
+        Self {
+            engine: MacOsMicroVmEngine::Lima,
+            binary: String::new(),
+            cpus: 0,
+            memory_mib: 0,
+            disk_gib: 20,
+            mac_address: String::new(),
+            hostname: String::new(),
+            machine_id: String::new(),
+            image: String::new(),
+            isolate_network: true,
+            rosetta: false,
+            kernel: String::new(),
+            initrd: String::new(),
+            rootfs: String::new(),
+            vsock_port: 5000,
+            attach_virtio_net: false,
+        }
+    }
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            shell: "auto".to_string(),
+            // Absent from `config.toml` -> the sandbox inherits the host language/timezone.
+            locale: None,
+            timezone: None,
+        }
+    }
+}
+
 impl Default for EnvConfig {
     fn default() -> Self {
         Self {
             passthrough: Vec::new(),
         }
+    }
+}
+
+/// Neutral sandbox locale used inside a macOS MicroVM guest (the only backend without a host to
+/// inherit from) when `[sandbox] locale` is not configured.
+pub const DEFAULT_SANDBOX_LOCALE: &str = "C.UTF-8";
+/// Neutral sandbox timezone used inside a macOS MicroVM guest when `[sandbox] timezone` is not
+/// configured.
+pub const DEFAULT_SANDBOX_TIMEZONE: &str = "UTC";
+
+/// Bare language codes expanded to a full `language_TERRITORY` pair before the charset is
+/// appended (`en` -> `en_US.UTF-8`). Codes that are already complete are never touched.
+const BARE_LANGUAGE_TERRITORY: &[(&str, &str)] = &[
+    ("en", "en_US"),
+    ("zh", "zh_CN"),
+    ("ja", "ja_JP"),
+    ("ko", "ko_KR"),
+    ("ru", "ru_RU"),
+    ("de", "de_DE"),
+    ("fr", "fr_FR"),
+    ("es", "es_ES"),
+    ("it", "it_IT"),
+    ("pt", "pt_BR"),
+    ("nl", "nl_NL"),
+    ("pl", "pl_PL"),
+    ("tr", "tr_TR"),
+    ("sv", "sv_SE"),
+    ("uk", "uk_UA"),
+    ("vi", "vi_VN"),
+    ("th", "th_TH"),
+    ("id", "id_ID"),
+    ("cs", "cs_CZ"),
+    ("hu", "hu_HU"),
+];
+
+/// Normalizes a user-supplied locale into a canonical `language_TERRITORY.CHARSET[@modifier]`
+/// name. Shorthands are completed instead of rejected:
+///
+/// - `zh-CN` / `zh_cn` -> `zh_CN.UTF-8`
+/// - `zh_CN` -> `zh_CN.UTF-8`
+/// - `en` -> `en_US.UTF-8`
+/// - `C` / `POSIX` -> kept as-is (they carry no charset)
+/// - `sr_RS@latin` -> `sr_RS.UTF-8@latin`
+///
+/// An empty input stays empty, which means "inherit the host locale".
+pub fn normalize_locale(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.eq_ignore_ascii_case("c") || trimmed.eq_ignore_ascii_case("posix") {
+        return trimmed.to_ascii_uppercase();
+    }
+
+    let (base_and_charset, modifier) = match trimmed.split_once('@') {
+        Some((base, modifier)) => (base, Some(modifier)),
+        None => (trimmed, None),
+    };
+    let (base, charset) = match base_and_charset.split_once('.') {
+        Some((base, charset)) => (base, Some(charset)),
+        None => (base_and_charset, None),
+    };
+
+    let base = base.replace('-', "_");
+    let base = if base.eq_ignore_ascii_case("c") || base.eq_ignore_ascii_case("posix") {
+        // `C` / `POSIX` are special-cased before the bare-language expansion below.
+        base.to_ascii_uppercase()
+    } else if base.contains('_') {
+        canonicalize_locale_base(&base)
+    } else {
+        let lower = base.to_ascii_lowercase();
+        match BARE_LANGUAGE_TERRITORY.iter().find(|(lang, _)| *lang == lower) {
+            Some((_, full)) => (*full).to_string(),
+            None => lower,
+        }
+    };
+
+    let charset = match charset {
+        Some(c) if c.eq_ignore_ascii_case("utf8") || c.eq_ignore_ascii_case("utf-8") => {
+            "UTF-8".to_string()
+        }
+        Some(c) => c.to_string(),
+        None => "UTF-8".to_string(),
+    };
+
+    let mut out = format!("{}.{}", base, charset);
+    if let Some(modifier) = modifier {
+        out.push('@');
+        out.push_str(modifier);
+    }
+    out
+}
+
+/// Lowercases the language subtag and uppercases a 2-letter / 3-digit territory subtag, leaving
+/// any script or variant subtag untouched (`zh_cn` -> `zh_CN`, `zh_Hans_CN` -> `zh_Hans_CN`).
+fn canonicalize_locale_base(base: &str) -> String {
+    let mut parts = base.splitn(3, '_');
+    let lang = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let territory = parts.next().map(|t| {
+        let is_territory = (t.len() == 2 && t.bytes().all(|b| b.is_ascii_alphabetic()))
+            || (t.len() == 3 && t.bytes().all(|b| b.is_ascii_digit()));
+        if is_territory {
+            t.to_ascii_uppercase()
+        } else {
+            t.to_string()
+        }
+    });
+    let variant = parts.next();
+
+    let mut out = lang;
+    if let Some(territory) = territory {
+        out.push('_');
+        out.push_str(&territory);
+    }
+    if let Some(variant) = variant {
+        out.push('_');
+        out.push_str(variant);
+    }
+    out
+}
+
+/// Normalizes a user-supplied timezone: trims it and reduces a full zoneinfo path
+/// (`/usr/share/zoneinfo/Asia/Shanghai`) to the plain IANA name. Empty stays empty
+/// ("inherit the host timezone").
+pub fn normalize_timezone(raw: &str) -> String {
+    let mut tz = raw.trim().to_string();
+    for prefix in [
+        "/usr/share/zoneinfo/",
+        "/var/db/timezone/zoneinfo/",
+        "/usr/share/lib/zoneinfo/",
+    ] {
+        if let Some(rest) = tz.strip_prefix(prefix) {
+            tz = rest.to_string();
+        }
+    }
+    tz
+}
+
+/// Rejects locale names that could never be a valid `LANG` / `LC_ALL` value (whitespace, path
+/// separators, shell metacharacters, ...). Empty means "inherit host" and is accepted.
+pub fn validate_locale_name(locale: &str) -> Result<()> {
+    if locale.is_empty() {
+        return Ok(());
+    }
+    if !locale
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@'))
+    {
+        anyhow::bail!(
+            "invalid sandbox locale `{}` (only ASCII letters, digits and `_ - . @` are allowed, e.g. `zh_CN.UTF-8` or `zh-CN`)",
+            locale
+        );
+    }
+    Ok(())
+}
+
+/// Rejects timezone names that are not plain IANA zone names — absolute paths and `..` would let
+/// a config value escape the zoneinfo database. Empty means "inherit host" and is accepted.
+pub fn validate_timezone_name(timezone: &str) -> Result<()> {
+    if timezone.is_empty() {
+        return Ok(());
+    }
+    if timezone.contains("..") || timezone.starts_with('/') || timezone.ends_with('/') {
+        anyhow::bail!(
+            "invalid sandbox timezone `{}` (expected an IANA zone name such as `UTC` or `Asia/Shanghai`, not a path)",
+            timezone
+        );
+    }
+    if !timezone
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+' | '.' | '/'))
+    {
+        anyhow::bail!(
+            "invalid sandbox timezone `{}` (only ASCII letters, digits and `_ - + . /` are allowed, e.g. `Asia/Shanghai`)",
+            timezone
+        );
+    }
+    Ok(())
+}
+
+impl Config {
+    /// Effective sandbox locale for `LANG` / `LC_ALL` / `LC_CTYPE`; empty = inherit host locale.
+    ///
+    /// Only `[sandbox] locale` forces a value; the legacy `[privacy] locale` is a
+    /// deprecated no-op. For a macOS MicroVM guest use
+    /// [`Config::effective_sandbox_locale_for_backend`] instead (it has no host to inherit from).
+    pub fn effective_sandbox_locale(&self) -> String {
+        normalize_locale(self.sandbox.locale.as_deref().unwrap_or_default())
+    }
+
+    /// Effective sandbox timezone for `TZ` (and `/etc/localtime` on Linux); empty = inherit host.
+    ///
+    /// Only `[sandbox] timezone` forces a value; the legacy `[privacy] timezone` is a
+    /// deprecated no-op. For a macOS MicroVM guest use
+    /// [`Config::effective_sandbox_timezone_for_backend`] instead.
+    pub fn effective_sandbox_timezone(&self) -> String {
+        normalize_timezone(self.sandbox.timezone.as_deref().unwrap_or_default())
+    }
+
+    /// Whether an unconfigured sandbox locale/timezone falls back to the neutral built-in defaults
+    /// instead of inheriting the host: a macOS MicroVM guest has no host to inherit from.
+    ///
+    /// `is_macos` is a parameter instead of `cfg!` so both branches stay unit-testable.
+    fn uses_neutral_defaults_on(&self, is_macos: bool) -> bool {
+        is_macos && self.macos.backend == MacOsBackend::Microvm
+    }
+
+    pub fn uses_neutral_locale_timezone_defaults(&self) -> bool {
+        self.uses_neutral_defaults_on(cfg!(target_os = "macos"))
+    }
+
+    fn resolve_locale_for(&self, is_macos: bool) -> String {
+        if self.sandbox.locale.is_none() && self.uses_neutral_defaults_on(is_macos) {
+            return DEFAULT_SANDBOX_LOCALE.to_string();
+        }
+        self.effective_sandbox_locale()
+    }
+
+    fn resolve_timezone_for(&self, is_macos: bool) -> String {
+        if self.sandbox.timezone.is_none() && self.uses_neutral_defaults_on(is_macos) {
+            return DEFAULT_SANDBOX_TIMEZONE.to_string();
+        }
+        self.effective_sandbox_timezone()
+    }
+
+    /// Effective sandbox locale for the backend selected on the current platform; empty = inherit
+    /// host locale.
+    pub fn effective_sandbox_locale_for_backend(&self) -> String {
+        self.resolve_locale_for(cfg!(target_os = "macos"))
+    }
+
+    /// Effective sandbox timezone for the backend selected on the current platform; empty =
+    /// inherit host timezone.
+    pub fn effective_sandbox_timezone_for_backend(&self) -> String {
+        self.resolve_timezone_for(cfg!(target_os = "macos"))
+    }
+
+    /// Where the effective locale/timezone came from, for diagnostics (`sc doctor`).
+    pub fn sandbox_locale_source(&self) -> &'static str {
+        if self.sandbox.locale.is_some() {
+            "[sandbox] locale"
+        } else if self.uses_neutral_locale_timezone_defaults() {
+            "unset (macOS MicroVM guest default)"
+        } else {
+            "unset (inherits the host locale)"
+        }
+    }
+
+    pub fn sandbox_timezone_source(&self) -> &'static str {
+        if self.sandbox.timezone.is_some() {
+            "[sandbox] timezone"
+        } else if self.uses_neutral_locale_timezone_defaults() {
+            "unset (macOS MicroVM guest default)"
+        } else {
+            "unset (inherits the host timezone)"
+        }
+    }
+
+    /// Fails the launch when the locale/timezone names that will actually be used are malformed,
+    /// instead of silently injecting a broken `TZ` / `LANG` into the sandbox.
+    pub fn validate_sandbox_locale_timezone(&self) -> Result<()> {
+        validate_locale_name(&self.effective_sandbox_locale_for_backend())
+            .context("invalid sandbox locale (`[sandbox] locale`)")?;
+        validate_timezone_name(&self.effective_sandbox_timezone_for_backend())
+            .context("invalid sandbox timezone (`[sandbox] timezone`)")?;
+        Ok(())
     }
 }
 
@@ -463,9 +954,9 @@ impl NetworkConfig {
             anyhow::bail!(
                 "No independent proxy/TUN egress is configured (`sidecar`, `upstream`, and `bind_interface` are all empty). Refusing to start sandbox.\n\
                  Configure one first, e.g.:\n  \
-                 sc use ~/sing-box.json --tun\n  \
-                 sc use ~/mihomo.yaml --tun\n  \
-                 sc use socks5h://127.0.0.1:10808 --tun"
+                 sc use ~/sing-box.json\n  \
+                 sc use ~/mihomo.yaml\n  \
+                 sc use socks5h://127.0.0.1:10808"
             );
         }
         Ok(())
@@ -614,12 +1105,78 @@ fn toml_str_array(items: &[String]) -> String {
     out
 }
 
+/// Renders every `[[filesystem.mounts]]` entry as an annotated TOML array-of-tables block.
+fn render_mounts(mounts: &[MountConfig]) -> String {
+    if mounts.is_empty() {
+        return "# （当前没有任何目录挂载：沙盒默认不暴露任何宿主机目录。按需取消下面的注释，或照此格式自行添加）\n\
+                #\n\
+                # 例 1：宿主机 ~/.config 只读暴露到沙盒 HOME 的 .config（git、gh、nvim、starship 等配置开箱即用）\n\
+                # [[filesystem.mounts]]\n\
+                # enabled = true\n\
+                # host = \"~/.config\"      # 宿主机路径（支持 ~/ 与 $VAR / ${VAR}）\n\
+                # guest = \"~/.config\"     # 沙盒内挂载点（~/ 表示沙盒 HOME；留空 \"\" = 与 host 同路径）\n\
+                # mode = \"ro\"             # \"ro\"（只读）| \"rw\"（可写，沙盒会直接修改宿主机文件）\n\
+                #\n\
+                # 例 2：fish 需要写入 ~/.config/fish/fish_variables（universal variables，原子写临时文件 + rename）；\n\
+                #       只读挂 ~/.config 时必须把这一条也加上，否则 fish 会报 Read-only file system。\n\
+                #       注意 mode = \"rw\" 意味着沙盒可以改写宿主机自己的 fish 配置。\n\
+                # [[filesystem.mounts]]\n\
+                # enabled = true\n\
+                # host = \"~/.config/fish\"\n\
+                # guest = \"~/.config/fish\"\n\
+                # mode = \"rw\"\n\
+                #\n\
+                # 例 3：把宿主机某个目录以读写方式挂到沙盒内的固定路径\n\
+                # [[filesystem.mounts]]\n\
+                # enabled = true\n\
+                # host = \"/srv/shared-cache\"\n\
+                # guest = \"/mnt/cache\"\n\
+                # mode = \"rw\"\n"
+            .to_string();
+    }
+
+    let mut out = String::new();
+    for (idx, m) in mounts.iter().enumerate() {
+        out.push_str(&format!(
+            "\n# ---- 挂载项 #{} ----\n\
+             [[filesystem.mounts]]\n\
+             # 是否启用该条挂载（false = 临时跳过，无需删除本段）\n\
+             enabled = {enabled}\n\
+             \n\
+             # 宿主机路径（支持 `~/` 与 `$VAR` / `${{VAR}}` 环境变量展开；不存在则启动时告警并跳过）\n\
+             host = {host}\n\
+             \n\
+             # 沙盒内挂载点（`~/` 表示沙盒 HOME；留空 \"\" 表示与 host 完全相同的路径）\n\
+             guest = {guest}\n\
+             \n\
+             # 权限：\"ro\"（默认，只读，推荐）| \"rw\"（可写，沙盒会直接修改宿主机文件，请谨慎开启）\n\
+             mode = {mode}\n",
+            idx + 1,
+            enabled = m.enabled,
+            host = toml_str(&m.host),
+            guest = toml_str(&m.guest),
+            mode = toml_str(&m.mode.to_string()),
+        ));
+    }
+    out
+}
+
 /// Renders `Config` as a clean, valid TOML document with detailed comments explaining every field.
 /// Used by both `sc init` and `sc use` so comments are always preserved when updating config.
 pub fn render_annotated_config(cfg: &Config) -> String {
     let binary_line = match &cfg.claude.binary {
         Some(b) => format!("binary = {}", toml_str(b)),
         None => "# binary = \"/path/to/claude\"".to_string(),
+    };
+    // Absent `[sandbox]` keys must stay absent so the sandbox keeps inheriting the host; an
+    // explicitly configured value (including `""` = inherit host) is written out verbatim.
+    let sandbox_locale_line = match &cfg.sandbox.locale {
+        Some(v) => format!("locale = {}", toml_str(v)),
+        None => "# locale = \"zh_CN.UTF-8\"".to_string(),
+    };
+    let sandbox_timezone_line = match &cfg.sandbox.timezone {
+        Some(v) => format!("timezone = {}", toml_str(v)),
+        None => "# timezone = \"Asia/Shanghai\"".to_string(),
     };
 
     format!(
@@ -791,6 +1348,33 @@ deny_workspace_paths = {deny_workspace_paths}
 # 是否自动只读挂载宿主机常见用户级开发工具链（.cargo/bin、.rustup、nvm/fnm、go/bin 等，自动排除凭据文件）
 auto_mount_toolchains = {auto_mount_toolchains}
 
+# 挂载到沙盒内的宿主机目录/文件列表（数组表，可配置任意多条；默认不挂载任何宿主机目录，示例见下方注释）
+# - host ：宿主机路径，支持 `~/` 与 `$VAR` / `${{VAR}}`；路径不存在时启动告警并跳过该条
+# - guest：沙盒内挂载点，支持 `~/`（= 沙盒 HOME）；留空 "" 表示与 host 完全相同路径
+# - mode ："ro"（默认，只读）| "rw"（可写，沙盒会直接修改宿主机文件）
+# - enabled：false 可临时跳过某一条而无需删除
+# 注意：整目录挂载不做任何过滤，宿主机该目录下的全部内容（含浏览器配置、密钥、~/.config/sandbox-claude 代理配置等）
+#       都会暴露给沙盒；请只挂载你确认可以暴露的目录，敏感目录请拆分成多条更精确的挂载。
+{mounts_block}
+
+[sandbox]
+# 沙盒会话使用的系统 shell（`sc shell` 直接启动它；`sc` 用它以登录 shell 启动 claude）：
+# - "auto"（默认）：使用宿主机当前用户的默认登录 shell（取 /etc/passwd，例如 /usr/bin/fish），
+#   沙盒内无法访问该 shell 时自动回退 /bin/bash → /bin/sh
+# - 绝对路径：强制指定某个 shell（例如 "/bin/zsh"）
+shell = {sandbox_shell}
+
+# 沙盒内语言环境（注入 LANG / LC_ALL / LC_CTYPE；与 [privacy] 无关，Linux / macOS 全部后端生效）：
+# - 完整 locale："zh_CN.UTF-8" / "en_US.UTF-8" / "C.UTF-8"
+# - 简写："zh-CN" / "zh_CN" / "en"（自动补全为 UTF-8，即 "zh_CN.UTF-8" / "en_US.UTF-8"）
+# - 留空 "" 或删除本行：继承宿主机语言环境（macOS MicroVM guest 无宿主机可继承，默认 "C.UTF-8"）
+{sandbox_locale_line}
+
+# 沙盒内时区（注入 TZ；Linux 同时覆写 /etc/localtime 与 /etc/timezone）：
+# - IANA 时区名："Asia/Shanghai" / "America/New_York" / "UTC"
+# - 留空 "" 或删除本行：继承宿主机时区（macOS MicroVM guest 默认 "UTC"）
+{sandbox_timezone_line}
+
 
 [privacy]
 # Linux 设备指纹屏蔽与按账号持久化虚拟设备画像（总开关，推荐 true）
@@ -812,11 +1396,61 @@ hide_sandbox_markers = {privacy_hide_sandbox_markers}
 # 彻底避免宿主机真实用户名出现在 PWD 与 PATH 中（如需按宿主机原绝对路径挂载可设为 false）
 virtual_workspace = {privacy_virtual_workspace}
 
-# 沙盒内固定时区（同步注入 TZ 并覆写 /etc/localtime，如 "UTC" 或 "America/New_York"；留空 "" 则继承宿主机）
-timezone = {privacy_timezone}
+# 【已废弃】旧版 [privacy] timezone / locale 不再影响任何后端，沙盒默认继承宿主机；
+# 需要固定语言/时区请改用 [sandbox] timezone / locale。下面两项仅保留原值备查
+# timezone = {privacy_timezone}
+# locale = {privacy_locale}
 
-# 沙盒内固定语言环境（如 "C.UTF-8" 或 "en_US.UTF-8"；留空 "" 则继承宿主机）
-locale = {privacy_locale}
+
+[macos]
+# 【仅 macOS 生效，Linux 下自动忽略】macOS 沙盒后端选择：
+# - "seatbelt"（默认）：原生 /usr/bin/sandbox-exec 轻量沙盒，毫秒启动，但无法伪造 macOS 硬件指纹
+# - "microvm" ：基于 Apple Virtualization.framework 的轻量 Linux MicroVM，彻底隔离并定制硬件级设备指纹
+backend = {macos_backend}
+
+
+[macos.microvm]
+# 【仅 macOS 且 macos.backend = "microvm" 生效】Apple Virtualization.framework 驱动引擎：
+# - "lima"（推荐）：使用 `limactl` + `vmType: "vz"`（Apple Virtualization.framework + 原生 virtiofs），自动拉取镜像与管理每账号独立 VM
+# - "vfkit"：直接调用 `vfkit`（Apple Virtualization.framework 极简 CLI），支持自定义内核/rootfs 与纯 virtio-vsock 无网卡隔离
+engine = {macos_vm_engine}
+
+# 可选：显式指定 `limactl` 或 `vfkit` 可执行文件路径；留空则自动从 PATH 查找
+binary = {macos_vm_binary}
+
+# MicroVM 虚拟 CPU 核数（0 表示自动沿用账号 device-profile.json 并安全限幅在 2~8 核）
+cpus = {macos_vm_cpus}
+
+# MicroVM 虚拟内存大小（MiB；0 表示自动沿用账号画像并安全限幅在 2048~8192 MiB）
+memory_mib = {macos_vm_memory_mib}
+
+# MicroVM 虚拟根磁盘容量（GiB，仅 lima 引擎生效）
+disk_gib = {macos_vm_disk_gib}
+
+# 定制虚拟网卡 MAC 地址（如 "52:54:00:aa:bb:cc"；留空则按账号自动生成并持久化在 device-profile.json）
+mac_address = {macos_vm_mac_address}
+
+# 定制 VM 内主机名（留空则沿用账号 device-profile.json 的 hostname）
+hostname = {macos_vm_hostname}
+
+# 定制 VM 内 32 位十六进制 /etc/machine-id（留空则沿用账号 device-profile.json 的 machine_id）
+machine_id = {macos_vm_machine_id}
+
+# 可选：自定义 Linux 云镜像 URL 或本地路径（仅 lima 引擎；留空默认使用官方 Ubuntu 24.04 LTS）
+image = {macos_vm_image}
+
+# 是否在 MicroVM 内启用内核级 Fail-Closed 防火墙，禁止沙盒用户绕过宿主机 Gate 代理直接走 vzNAT 上网（强烈推荐 true）
+isolate_network = {macos_vm_isolate_network}
+
+# Apple Silicon 上是否在 arm64 Linux MicroVM 内启用 Apple Rosetta 2 x86_64 转译（仅 lima 引擎）
+rosetta = {macos_vm_rosetta}
+
+# 以下 5 项仅 `engine = "vfkit"` 生效：自定义内核 / initrd / rootfs 镜像与 virtio-vsock 代理桥接
+kernel = {macos_vm_kernel}
+initrd = {macos_vm_initrd}
+rootfs = {macos_vm_rootfs}
+vsock_port = {macos_vm_vsock_port}
+attach_virtio_net = {macos_vm_attach_virtio_net}
 
 
 [env]
@@ -868,6 +1502,10 @@ passthrough = {env_passthrough}
         extra_ro_binds = toml_str_array(&cfg.filesystem.extra_ro_binds),
         deny_workspace_paths = toml_str_array(&cfg.filesystem.deny_workspace_paths),
         auto_mount_toolchains = cfg.filesystem.auto_mount_toolchains,
+        mounts_block = render_mounts(&cfg.filesystem.mounts),
+        sandbox_shell = toml_str(&cfg.sandbox.shell),
+        sandbox_locale_line = sandbox_locale_line,
+        sandbox_timezone_line = sandbox_timezone_line,
         privacy_enabled = cfg.privacy.enabled,
         privacy_mask_os_identity = cfg.privacy.mask_os_identity,
         privacy_mask_hardware_info = cfg.privacy.mask_hardware_info,
@@ -875,6 +1513,23 @@ passthrough = {env_passthrough}
         privacy_virtual_workspace = cfg.privacy.virtual_workspace,
         privacy_timezone = toml_str(&cfg.privacy.timezone),
         privacy_locale = toml_str(&cfg.privacy.locale),
+        macos_backend = toml_str(&cfg.macos.backend.to_string()),
+        macos_vm_engine = toml_str(&cfg.macos.microvm.engine.to_string()),
+        macos_vm_binary = toml_str(&cfg.macos.microvm.binary),
+        macos_vm_cpus = cfg.macos.microvm.cpus,
+        macos_vm_memory_mib = cfg.macos.microvm.memory_mib,
+        macos_vm_disk_gib = cfg.macos.microvm.disk_gib,
+        macos_vm_mac_address = toml_str(&cfg.macos.microvm.mac_address),
+        macos_vm_hostname = toml_str(&cfg.macos.microvm.hostname),
+        macos_vm_machine_id = toml_str(&cfg.macos.microvm.machine_id),
+        macos_vm_image = toml_str(&cfg.macos.microvm.image),
+        macos_vm_isolate_network = cfg.macos.microvm.isolate_network,
+        macos_vm_rosetta = cfg.macos.microvm.rosetta,
+        macos_vm_kernel = toml_str(&cfg.macos.microvm.kernel),
+        macos_vm_initrd = toml_str(&cfg.macos.microvm.initrd),
+        macos_vm_rootfs = toml_str(&cfg.macos.microvm.rootfs),
+        macos_vm_vsock_port = cfg.macos.microvm.vsock_port,
+        macos_vm_attach_virtio_net = cfg.macos.microvm.attach_virtio_net,
         env_passthrough = toml_str_array(&cfg.env.passthrough),
     )
 }
@@ -896,12 +1551,21 @@ mod tests {
         let annotated = render_annotated_config(&cfg);
         assert!(annotated.contains("# 是否在多个 sandbox-claude 沙盒间共享"));
         assert!(annotated.contains("check_host = \"claude.ai\""));
+        assert!(annotated.contains("[sandbox]"));
+        assert!(annotated.contains("shell = \"auto\""));
+        assert!(annotated.contains("[[filesystem.mounts]]"));
+        // No mounts by default: the template only carries commented examples.
+        assert!(annotated.contains("# host = \"~/.config\""));
+        assert!(annotated.contains("# host = \"~/.config/fish\""));
         let parsed: Config = toml::from_str(&annotated).unwrap();
+        assert_eq!(parsed.sandbox.shell, "auto");
         assert_eq!(parsed.claude.shared, cfg.claude.shared);
         assert_eq!(parsed.network.mode, cfg.network.mode);
         assert_eq!(parsed.network.tun.check_host, "claude.ai");
         assert_eq!(parsed.network.tun.check_port, 443);
         assert_eq!(parsed.network.allow_domains, cfg.network.allow_domains);
+        assert_eq!(parsed.filesystem.mounts, cfg.filesystem.mounts);
+        assert!(parsed.filesystem.mounts.is_empty());
         assert!(parsed.privacy.enabled);
         assert!(parsed.privacy.mask_os_identity);
         assert!(parsed.privacy.mask_hardware_info);
@@ -909,6 +1573,64 @@ mod tests {
         assert!(parsed.privacy.virtual_workspace);
         assert_eq!(parsed.privacy.timezone, "UTC");
         assert_eq!(parsed.privacy.locale, "C.UTF-8");
+        // `[sandbox] locale/timezone` stay absent (commented out): the sandbox then inherits the
+        // host language/timezone, and the deprecated `[privacy]` values are ignored.
+        assert_eq!(parsed.sandbox.locale, None);
+        assert_eq!(parsed.sandbox.timezone, None);
+        assert_eq!(parsed.effective_sandbox_locale(), "");
+        assert_eq!(parsed.effective_sandbox_timezone(), "");
+        assert_eq!(parsed.macos.backend, MacOsBackend::Seatbelt);
+        assert_eq!(parsed.macos.microvm.engine, MacOsMicroVmEngine::Lima);
+        assert!(parsed.macos.microvm.isolate_network);
+        assert_eq!(parsed.macos.microvm.vsock_port, 5000);
+        assert!(!parsed.macos.microvm.attach_virtio_net);
+    }
+
+    #[test]
+    fn mounts_parse_with_defaults_and_explicit_empty_list() {
+        // Missing `mounts` key -> nothing is mounted by default
+        let cfg: Config = toml::from_str("[filesystem]\n").unwrap();
+        assert_eq!(cfg.filesystem.mounts, default_mounts());
+        assert!(cfg.filesystem.mounts.is_empty());
+
+        // Explicit empty list turns every mount off
+        let cfg: Config = toml::from_str("[filesystem]\nmounts = []\n").unwrap();
+        assert!(cfg.filesystem.mounts.is_empty());
+
+        // Per-entry defaults: enabled = true, mode = ro, guest = same path as host
+        let cfg: Config = toml::from_str(
+            "[[filesystem.mounts]]\n\
+             host = \"~/data\"\n\
+             \n\
+             [[filesystem.mounts]]\n\
+             host = \"/srv/cache\"\n\
+             guest = \"/mnt/cache\"\n\
+             mode = \"rw\"\n\
+             enabled = false\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.filesystem.mounts.len(), 2);
+        assert_eq!(
+            cfg.filesystem.mounts[0],
+            MountConfig {
+                enabled: true,
+                host: "~/data".to_string(),
+                guest: String::new(),
+                mode: MountMode::Ro,
+            }
+        );
+        assert_eq!(cfg.filesystem.mounts[1].guest, "/mnt/cache");
+        assert_eq!(cfg.filesystem.mounts[1].mode, MountMode::Rw);
+        assert!(!cfg.filesystem.mounts[1].enabled);
+
+        // Legacy `~/.config` inheritance keys are ignored (superseded by `mounts`)
+        let cfg: Config = toml::from_str(
+            "[filesystem]\n\
+             inherit_user_config = false\n\
+             exclude_user_config = [\"gh\"]\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.filesystem.mounts, default_mounts());
     }
 
     #[test]
@@ -937,6 +1659,166 @@ mod tests {
                 .unwrap_or_else(|e| panic!("failed to sanitize {}: {:#}", name, e));
             assert!(sanitized.contains("24567"));
         }
+    }
+
+    #[test]
+    fn sandbox_locale_and_timezone_precedence_and_normalization() {
+        // 1. Nothing configured -> inherit the host; the deprecated `[privacy]` values are ignored
+        let mut cfg = Config::default();
+        assert_eq!(cfg.effective_sandbox_locale(), "");
+        assert_eq!(cfg.effective_sandbox_timezone(), "");
+        cfg.privacy.locale = "en_US.UTF-8".into();
+        cfg.privacy.timezone = "America/New_York".into();
+        assert_eq!(cfg.effective_sandbox_locale(), "");
+        assert_eq!(cfg.effective_sandbox_timezone(), "");
+
+        // 2. `[sandbox]` (or a CLI override) is the only thing that forces a value
+        cfg.sandbox.locale = Some("zh-CN".into());
+        cfg.sandbox.timezone = Some("Asia/Shanghai".into());
+        assert_eq!(cfg.effective_sandbox_locale(), "zh_CN.UTF-8");
+        assert_eq!(cfg.effective_sandbox_timezone(), "Asia/Shanghai");
+
+        // 3. Explicit empty string means "inherit host" as well
+        cfg.sandbox.locale = Some(String::new());
+        cfg.sandbox.timezone = Some("  ".into());
+        assert_eq!(cfg.effective_sandbox_locale(), "");
+        assert_eq!(cfg.effective_sandbox_timezone(), "");
+
+        // 4. Independent of `[privacy] enabled`
+        cfg.privacy.enabled = false;
+        cfg.sandbox.locale = Some("ja".into());
+        assert_eq!(cfg.effective_sandbox_locale(), "ja_JP.UTF-8");
+
+        // 5. Full zoneinfo paths are reduced to the plain IANA name
+        cfg.sandbox.timezone = Some("/usr/share/zoneinfo/Europe/Berlin".into());
+        assert_eq!(cfg.effective_sandbox_timezone(), "Europe/Berlin");
+    }
+
+    #[test]
+    fn locale_shorthands_are_normalized_to_utf8() {
+        for (raw, expected) in [
+            ("", ""),
+            ("   ", ""),
+            ("C", "C"),
+            ("posix", "POSIX"),
+            ("C.UTF-8", "C.UTF-8"),
+            ("zh-CN", "zh_CN.UTF-8"),
+            ("zh_cn", "zh_CN.UTF-8"),
+            ("zh_CN", "zh_CN.UTF-8"),
+            ("zh_CN.utf8", "zh_CN.UTF-8"),
+            ("zh-CN.UTF-8", "zh_CN.UTF-8"),
+            ("en", "en_US.UTF-8"),
+            ("en-US", "en_US.UTF-8"),
+            ("ko", "ko_KR.UTF-8"),
+            ("sr_RS@latin", "sr_RS.UTF-8@latin"),
+            ("zh_Hans_CN", "zh_Hans_CN.UTF-8"),
+            ("  fr_FR.UTF-8  ", "fr_FR.UTF-8"),
+            // Unknown bare language: keep it and let the availability check warn
+            ("xx", "xx.UTF-8"),
+        ] {
+            assert_eq!(normalize_locale(raw), expected, "input {raw:?}");
+        }
+
+        assert_eq!(normalize_timezone("  Asia/Tokyo "), "Asia/Tokyo");
+        assert_eq!(normalize_timezone("UTC"), "UTC");
+        assert_eq!(normalize_timezone(""), "");
+    }
+
+    #[test]
+    fn malformed_locale_and_timezone_names_are_rejected() {
+        for ok in ["", "zh_CN.UTF-8", "C", "POSIX", "sr_RS.UTF-8@latin", "zh-CN"] {
+            assert!(validate_locale_name(ok).is_ok(), "locale {ok:?}");
+        }
+        for ok in ["", "Asia/Shanghai", "UTC", "Etc/GMT+8", "America/Port-au-Prince"] {
+            assert!(validate_timezone_name(ok).is_ok(), "timezone {ok:?}");
+        }
+        for bad in ["zh CN.UTF-8", "zh_CN;rm -rf /", "/etc/localtime", "en/US", "zh_CN$(id)"] {
+            assert!(validate_locale_name(bad).is_err(), "locale {bad:?}");
+        }
+        for bad in [
+            "../../etc/shadow",
+            "/usr/share/zoneinfo/UTC",
+            "Asia/../../etc/passwd",
+            "Asia/Shanghai;id",
+            "Asia/Shanghai ",
+        ] {
+            assert!(validate_timezone_name(bad).is_err(), "timezone {bad:?}");
+        }
+
+        let mut cfg = Config::default();
+        cfg.sandbox.timezone = Some("../etc/passwd".into());
+        assert!(cfg.validate_sandbox_locale_timezone().is_err());
+        cfg.sandbox.timezone = Some("UTC".into());
+        cfg.sandbox.locale = Some("bad locale".into());
+        assert!(cfg.validate_sandbox_locale_timezone().is_err());
+        cfg.sandbox.locale = Some("zh-CN".into());
+        assert!(cfg.validate_sandbox_locale_timezone().is_ok());
+    }
+
+    #[test]
+    fn configured_sandbox_locale_and_timezone_survive_config_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.sandbox.locale = Some("zh-CN".into());
+        cfg.sandbox.timezone = Some("Asia/Shanghai".into());
+
+        let annotated = render_annotated_config(&cfg);
+        assert!(annotated.contains("locale = \"zh-CN\""));
+        assert!(annotated.contains("timezone = \"Asia/Shanghai\""));
+
+        let parsed: Config = toml::from_str(&annotated).unwrap();
+        assert_eq!(parsed.sandbox.locale.as_deref(), Some("zh-CN"));
+        assert_eq!(parsed.sandbox.timezone.as_deref(), Some("Asia/Shanghai"));
+        assert_eq!(parsed.effective_sandbox_locale(), "zh_CN.UTF-8");
+        assert_eq!(parsed.effective_sandbox_timezone(), "Asia/Shanghai");
+
+        // An explicit `""` (= inherit host) must round-trip as `Some("")`, not as "absent"
+        let mut inherit = Config::default();
+        inherit.sandbox.locale = Some(String::new());
+        inherit.sandbox.timezone = Some(String::new());
+        let parsed: Config = toml::from_str(&render_annotated_config(&inherit)).unwrap();
+        assert_eq!(parsed.sandbox.locale.as_deref(), Some(""));
+        assert_eq!(parsed.effective_sandbox_locale(), "");
+        assert_eq!(parsed.effective_sandbox_timezone(), "");
+    }
+
+    #[test]
+    fn every_backend_inherits_the_host_unless_sandbox_locale_timezone_is_set() {
+        let mut cfg = Config::default();
+        // The deprecated `[privacy]` values must never leak into any backend
+        cfg.privacy.locale = "en_US.UTF-8".into();
+        cfg.privacy.timezone = "America/New_York".into();
+
+        // Linux and macOS Seatbelt: nothing configured -> inherit the host
+        assert!(!cfg.uses_neutral_defaults_on(false));
+        assert_eq!(cfg.resolve_locale_for(false), "");
+        assert_eq!(cfg.resolve_timezone_for(false), "");
+        assert_eq!(cfg.resolve_locale_for(true), "");
+        assert_eq!(cfg.resolve_timezone_for(true), "");
+        assert_eq!(cfg.sandbox_locale_source(), "unset (inherits the host locale)");
+        assert_eq!(
+            cfg.sandbox_timezone_source(),
+            "unset (inherits the host timezone)"
+        );
+
+        // `[sandbox]` (or a CLI override) forces the value on every backend
+        cfg.sandbox.locale = Some("zh-CN".into());
+        cfg.sandbox.timezone = Some("Asia/Shanghai".into());
+        assert_eq!(cfg.resolve_locale_for(false), "zh_CN.UTF-8");
+        assert_eq!(cfg.resolve_timezone_for(false), "Asia/Shanghai");
+        assert_eq!(cfg.resolve_locale_for(true), "zh_CN.UTF-8");
+        assert_eq!(cfg.resolve_timezone_for(true), "Asia/Shanghai");
+        assert_eq!(cfg.sandbox_locale_source(), "[sandbox] locale");
+
+        // macOS MicroVM: no host to inherit from -> neutral guest defaults when unset
+        cfg.macos.backend = MacOsBackend::Microvm;
+        cfg.sandbox.locale = None;
+        cfg.sandbox.timezone = None;
+        assert!(cfg.uses_neutral_defaults_on(true));
+        assert_eq!(cfg.resolve_locale_for(true), DEFAULT_SANDBOX_LOCALE);
+        assert_eq!(cfg.resolve_timezone_for(true), DEFAULT_SANDBOX_TIMEZONE);
+        // ... and still honours an explicit value
+        cfg.sandbox.locale = Some("zh-CN".into());
+        assert_eq!(cfg.resolve_locale_for(true), "zh_CN.UTF-8");
     }
 
     #[test]

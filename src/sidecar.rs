@@ -113,7 +113,7 @@ pub async fn start_sidecar_tagged(
     let binary_path = resolve_sidecar_binary(cfg)?;
     if cfg.config.trim().is_empty() {
         bail!(
-            "network.sidecar.enabled is true, but `network.sidecar.config` is empty (pass --sidecar-config <PATH> or set it in config.toml)"
+            "network.sidecar.enabled is true, but `network.sidecar.config` is empty (set it in config.toml, or run `sc use <proxy config>`)"
         );
     }
     let orig_config_path = expand_tilde(cfg.config.trim());
@@ -932,7 +932,7 @@ fn allocate_ephemeral_port() -> Result<u16> {
 }
 
 /// Auto-detects the sidecar engine (`sing-box`, `mihomo`/`clash`, or `xray`) from config content
-/// and filename so users don't have to pass `--sidecar-engine` manually.
+/// and filename so users don't have to set `network.sidecar.engine` manually.
 pub fn detect_sidecar_engine(path: &Path, raw: &str) -> Result<SidecarEngine> {
     let cleaned = strip_jsonc_comments(raw);
     if let Ok(json) = serde_json::from_str::<serde_json::Value>(&cleaned) {

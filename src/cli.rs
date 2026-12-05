@@ -1,4 +1,4 @@
-use crate::config::{NetworkMode, SidecarEngine};
+use crate::config::SidecarEngine;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
@@ -21,98 +21,28 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
+/// Per-session launch options.
+///
+/// Everything that is a plain `config.toml` setting (network mode, upstream/sidecar, TUN stack,
+/// kill-switch, macOS backend, `[claude] shared`, `[sandbox] locale` / `timezone`, ...) is
+/// configured in `~/.config/sandbox-claude/config.toml` only and deliberately has no CLI flag.
 #[derive(Debug, Clone, Args)]
 pub struct RunOpts {
-    /// Override network mode: strict | dev | open
-    #[arg(long, value_enum)]
-    pub net: Option<NetModeArg>,
-
-    /// Smart proxy shortcut: config path, profile name in ~/.config/sandbox-claude/proxies/, or socks5h:// / http:// URL
+    /// One-off proxy for this session: config path, profile name in ~/.config/sandbox-claude/proxies/, or socks5h:// / http:// URL
     #[arg(long, value_name = "NAME_FILE_OR_URL")]
     pub proxy: Option<String>,
 
-    /// Override dedicated upstream proxy (e.g. socks5h://127.0.0.1:10808 or http://...)
-    #[arg(long)]
-    pub upstream: Option<String>,
-
-    /// Override dedicated outbound network interface (e.g. wg0, utun4)
-    #[arg(long)]
-    pub bind_interface: Option<String>,
-
-    /// Enable rootless in-sandbox dedicated `tun0` virtual NIC + Fake-DNS (Linux)
-    #[arg(long, conflicts_with = "no_tun")]
-    pub tun: bool,
-
-    /// Force L7 dual-protocol proxy stack instead of `tun0` for this session
-    #[arg(long, conflicts_with = "tun")]
-    pub no_tun: bool,
-
-    /// Launch an isolated sandbox-dedicated proxy core sidecar (sing-box | mihomo | clash | xray)
-    #[arg(long, value_enum)]
-    pub sidecar_engine: Option<SidecarEngineArg>,
-
-    /// Path to sandbox-dedicated sidecar proxy config file (implies sidecar enabled)
-    #[arg(long)]
-    pub sidecar_config: Option<PathBuf>,
-
-    /// Optional explicit binary path for the sidecar proxy core
-    #[arg(long)]
-    pub sidecar_bin: Option<PathBuf>,
-
-    /// Share isolated .claude across sandbox-claude sandboxes (always isolated from host ~/.claude)
-    #[arg(long, conflicts_with = "no_shared_claude")]
-    pub shared_claude: bool,
-
-    /// Do not share .claude with other sandboxes; use a dedicated per-sandbox .claude directory
-    #[arg(long, alias = "isolated-claude", conflicts_with = "shared_claude")]
-    pub no_shared_claude: bool,
-
-    /// Claude account name to use for this session (e.g. `-a work`; alias: `--claude-pool`)
-    #[arg(
-        short = 'a',
-        long = "account",
-        alias = "claude-pool",
-        value_name = "NAME",
-        conflicts_with = "no_shared_claude"
-    )]
+    /// Claude account name to use for this session (e.g. `-a work`)
+    #[arg(short = 'a', long = "account", value_name = "NAME")]
     pub account: Option<String>,
 
     /// Interactively select which Claude account to use before launching
-    #[arg(long, conflicts_with_all = ["account", "no_shared_claude"])]
+    #[arg(long, conflicts_with = "account")]
     pub pick_account: bool,
-
-    /// Explicit sandbox ID (used when --no-shared-claude is active)
-    #[arg(long)]
-    pub sandbox: Option<String>,
-
-    /// Disable emergency host-network kill-switch for this session
-    #[arg(long)]
-    pub no_killswitch: bool,
-
-    /// Workspace directory to mount read-write (defaults to current working directory)
-    #[arg(long)]
-    pub workspace: Option<PathBuf>,
 
     /// Arguments passed directly through to `claude`
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub claude_args: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum NetModeArg {
-    Strict,
-    Dev,
-    Open,
-}
-
-impl From<NetModeArg> for NetworkMode {
-    fn from(v: NetModeArg) -> Self {
-        match v {
-            NetModeArg::Strict => NetworkMode::Strict,
-            NetModeArg::Dev => NetworkMode::Dev,
-            NetModeArg::Open => NetworkMode::Open,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -140,12 +70,6 @@ pub enum Command {
     Use {
         /// Profile name in ~/.config/sandbox-claude/proxies/, config file path (sing-box/mihomo/xray), proxy URL, or `off`
         target: Option<String>,
-        /// Enable Linux rootless in-sandbox `tun0` virtual NIC as default
-        #[arg(long, conflicts_with = "no_tun")]
-        tun: bool,
-        /// Use L7 dual-protocol proxy stack as default
-        #[arg(long, conflicts_with = "tun")]
-        no_tun: bool,
         /// Optional explicit engine override (normally auto-detected from config file)
         #[arg(long, value_enum)]
         engine: Option<SidecarEngineArg>,
@@ -166,40 +90,9 @@ pub enum Command {
         /// Account name to log into (e.g. `sc login work`; defaults to current default account)
         #[arg(value_name = "ACCOUNT")]
         account: Option<String>,
-        /// Account name flag (alternative to positional ACCOUNT; alias: --claude-pool)
-        #[arg(
-            short = 'a',
-            long = "account",
-            alias = "claude-pool",
-            value_name = "NAME",
-            conflicts_with_all = ["account", "no_shared_claude"]
-        )]
-        account_flag: Option<String>,
         /// Set this account as the default account after logging in
-        #[arg(long = "default", conflicts_with = "no_shared_claude")]
+        #[arg(long = "default")]
         set_default: bool,
-        #[arg(long, conflicts_with = "no_shared_claude")]
-        shared_claude: bool,
-        #[arg(long, alias = "isolated-claude", conflicts_with = "shared_claude")]
-        no_shared_claude: bool,
-        #[arg(long)]
-        sandbox: Option<String>,
-        #[arg(long, value_name = "FILE_OR_URL")]
-        proxy: Option<String>,
-        #[arg(long)]
-        upstream: Option<String>,
-        #[arg(long)]
-        bind_interface: Option<String>,
-        #[arg(long, conflicts_with = "no_tun")]
-        tun: bool,
-        #[arg(long, conflicts_with = "tun")]
-        no_tun: bool,
-        #[arg(long, value_enum)]
-        sidecar_engine: Option<SidecarEngineArg>,
-        #[arg(long)]
-        sidecar_config: Option<PathBuf>,
-        #[arg(long)]
-        sidecar_bin: Option<PathBuf>,
         /// Allow host localhost browser callback during login (otherwise uses native code-paste flow)
         #[arg(long)]
         browser_callback: bool,
@@ -238,9 +131,6 @@ pub enum Command {
         /// Print recent matching lines and exit without following new logs
         #[arg(long)]
         no_follow: bool,
-        /// Follow log output in real time (enabled by default)
-        #[arg(short = 'f', long, conflicts_with = "no_follow")]
-        follow: bool,
     },
 
     /// Check host environment dependencies (bwrap/sandbox-exec, claude binary, upstream health)
@@ -431,7 +321,8 @@ mod tests {
             "/tmp/test.toml",
             "use",
             "/tmp/sb.json",
-            "--tun",
+            "--engine",
+            "sing-box",
         ])
         .unwrap();
         assert_eq!(c1.config, Some(PathBuf::from("/tmp/test.toml")));
@@ -439,8 +330,8 @@ mod tests {
             c1.command,
             Some(Command::Use {
                 target: Some(_),
-                tun: true,
-                ..
+                engine: Some(SidecarEngineArg::SingBox),
+                bin: None,
             })
         ));
 
@@ -450,23 +341,16 @@ mod tests {
         assert_eq!(c2.run_opts.claude_args, vec!["-p", "explain this repo"]);
 
         // 3. One-off --proxy + claude flags
-        let c3 = Cli::try_parse_from([
-            "sc",
-            "--proxy",
-            "mihomo",
-            "--tun",
-            "--dangerously-skip-permissions",
-        ])
-        .unwrap();
+        let c3 = Cli::try_parse_from(["sc", "--proxy", "mihomo", "--dangerously-skip-permissions"])
+            .unwrap();
         assert!(c3.command.is_none());
         assert_eq!(c3.run_opts.proxy.as_deref(), Some("mihomo"));
-        assert!(c3.run_opts.tun);
         assert_eq!(
             c3.run_opts.claude_args,
             vec!["--dangerously-skip-permissions"]
         );
 
-        // 4. `logs` defaults to follow mode; supports `-f` and `--no-follow`
+        // 4. `logs` follows by default; `--no-follow` prints and exits
         let c4 = Cli::try_parse_from(["sc", "logs"]).unwrap();
         assert!(matches!(
             c4.command,
@@ -475,12 +359,11 @@ mod tests {
                 killswitch: false,
                 lines: 50,
                 no_follow: false,
-                follow: false,
             })
         ));
 
-        let c5 = Cli::try_parse_from(["sc", "logs", "--no-follow", "-n", "10", "--blocked"])
-            .unwrap();
+        let c5 =
+            Cli::try_parse_from(["sc", "logs", "--no-follow", "-n", "10", "--blocked"]).unwrap();
         assert!(matches!(
             c5.command,
             Some(Command::Logs {
@@ -488,11 +371,10 @@ mod tests {
                 killswitch: false,
                 lines: 10,
                 no_follow: true,
-                follow: false,
             })
         ));
 
-        let c6 = Cli::try_parse_from(["sc", "logs", "-f", "--killswitch"]).unwrap();
+        let c6 = Cli::try_parse_from(["sc", "logs", "--killswitch"]).unwrap();
         assert!(matches!(
             c6.command,
             Some(Command::Logs {
@@ -500,60 +382,66 @@ mod tests {
                 killswitch: true,
                 lines: 50,
                 no_follow: false,
-                follow: true,
             })
         ));
 
-        // 5. Multi-account flags & subcommands
+        // 5. Account selection
         let c7 = Cli::try_parse_from(["sc", "-a", "work", "-p", "hello"]).unwrap();
         assert!(c7.command.is_none());
         assert_eq!(c7.run_opts.account.as_deref(), Some("work"));
         assert_eq!(c7.run_opts.claude_args, vec!["-p", "hello"]);
 
-        // Legacy `--claude-pool` alias still works
-        let c8 = Cli::try_parse_from(["sc", "--claude-pool", "personal"]).unwrap();
-        assert_eq!(c8.run_opts.account.as_deref(), Some("personal"));
-
-        // Interactive account picker flag
+        // Interactive account picker flag (and it conflicts with `-a`)
         let c9 = Cli::try_parse_from(["sc", "--pick-account"]).unwrap();
         assert!(c9.run_opts.pick_account);
+        assert!(Cli::try_parse_from(["sc", "-a", "work", "--pick-account"]).is_err());
 
-        // `sc login work --default`
-        let c10 = Cli::try_parse_from(["sc", "login", "work", "--default"]).unwrap();
+        // `sc shell` takes the same per-session options
+        let c10 = Cli::try_parse_from(["sc", "shell", "-a", "work"]).unwrap();
         assert!(matches!(
             c10.command,
+            Some(Command::Shell { ref opts }) if opts.account.as_deref() == Some("work")
+        ));
+
+        // `sc login work --default`
+        let c11 = Cli::try_parse_from(["sc", "login", "work", "--default"]).unwrap();
+        assert!(matches!(
+            c11.command,
             Some(Command::Login {
                 account: Some(ref name),
                 set_default: true,
-                ..
+                browser_callback: false,
             }) if name == "work"
         ));
 
         // `sc account use work` and alias `sc accounts`
-        let c11 = Cli::try_parse_from(["sc", "account", "use", "work"]).unwrap();
+        let c12 = Cli::try_parse_from(["sc", "account", "use", "work"]).unwrap();
         assert!(matches!(
-            c11.command,
+            c12.command,
             Some(Command::Account {
                 action: Some(AccountAction::Use { ref name })
             }) if name == "work"
         ));
-        let c12 = Cli::try_parse_from(["sc", "accounts"]).unwrap();
-        assert!(matches!(c12.command, Some(Command::Account { action: None })));
-
-        let c13 = Cli::try_parse_from(["sc", "account", "mv", "alice-company", "work"]).unwrap();
+        let c13 = Cli::try_parse_from(["sc", "accounts"]).unwrap();
         assert!(matches!(
             c13.command,
+            Some(Command::Account { action: None })
+        ));
+
+        let c14 = Cli::try_parse_from(["sc", "account", "mv", "alice-company", "work"]).unwrap();
+        assert!(matches!(
+            c14.command,
             Some(Command::Account {
                 action: Some(AccountAction::Rename {
                     ref old_name,
-                    ref new_name
+                    ref new_name,
                 })
             }) if old_name == "alice-company" && new_name == "work"
         ));
 
-        let c14 = Cli::try_parse_from(["sc", "account", "identity", "work", "--rotate"]).unwrap();
+        let c15 = Cli::try_parse_from(["sc", "account", "identity", "work", "--rotate"]).unwrap();
         assert!(matches!(
-            c14.command,
+            c15.command,
             Some(Command::Account {
                 action: Some(AccountAction::Identity {
                     name: Some(ref n),
@@ -561,5 +449,63 @@ mod tests {
                 })
             }) if n == "work"
         ));
+    }
+
+    /// Options that only duplicate a `config.toml` setting were removed from the CLI: they must
+    /// no longer be parsed into any sandbox-claude field.
+    #[test]
+    fn config_only_options_are_no_longer_cli_flags() {
+        // On the launch path unknown flags are forwarded verbatim to `claude` (passthrough), so
+        // they must never land in a sandbox-claude option.
+        for args in [
+            vec!["sc", "--tun"],
+            vec!["sc", "--no-tun"],
+            vec!["sc", "--net", "dev"],
+            vec!["sc", "--upstream", "socks5h://127.0.0.1:10808"],
+            vec!["sc", "--bind-interface", "wg0"],
+            vec!["sc", "--sidecar-engine", "xray"],
+            vec!["sc", "--sidecar-config", "/tmp/x.json"],
+            vec!["sc", "--sidecar-bin", "/usr/bin/sing-box"],
+            vec!["sc", "--no-shared-claude"],
+            vec!["sc", "--shared-claude"],
+            vec!["sc", "--no-killswitch"],
+            vec!["sc", "--macos-backend", "microvm"],
+            vec!["sc", "--locale", "zh-CN"],
+            vec!["sc", "--lang", "en"],
+            vec!["sc", "--timezone", "UTC"],
+            vec!["sc", "--tz", "UTC"],
+            vec!["sc", "--sandbox", "abc"],
+            vec!["sc", "--workspace", "/tmp"],
+            vec!["sc", "--claude-pool", "work"],
+        ] {
+            let cli = Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert!(
+                cli.command.is_none(),
+                "{args:?} must not select a subcommand"
+            );
+            assert_eq!(cli.run_opts.proxy, None, "{args:?}");
+            assert_eq!(cli.run_opts.account, None, "{args:?}");
+            assert!(!cli.run_opts.pick_account, "{args:?}");
+            assert_eq!(
+                cli.run_opts.claude_args,
+                args[1..].to_vec(),
+                "{args:?} must be forwarded to claude untouched"
+            );
+        }
+
+        // Subcommands have no passthrough, so the removed flags are hard errors there.
+        for args in [
+            vec!["sc", "use", "sing-box", "--tun"],
+            vec!["sc", "use", "sing-box", "--no-tun"],
+            vec!["sc", "login", "work", "--proxy", "mihomo"],
+            vec!["sc", "login", "work", "--locale", "zh-CN"],
+            vec!["sc", "login", "work", "-a", "other"],
+            vec!["sc", "logs", "-f"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&args).is_err(),
+                "{args:?} must be rejected"
+            );
+        }
     }
 }

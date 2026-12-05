@@ -44,7 +44,7 @@ pub fn sanitize_name(name: &str) -> String {
     }
 }
 
-/// Derives a deterministic short sandbox ID from workspace path if user didn't pass `--sandbox`.
+/// Derives a deterministic short sandbox ID from the workspace path.
 pub fn derive_sandbox_id(workspace: &Path) -> String {
     let base_name = workspace
         .file_name()
@@ -133,6 +133,7 @@ impl GatePaths {
             &self.sandbox_home.join(".cache"),
             &self.sandbox_home.join(".config"),
             &self.sandbox_home.join(".local").join("share"),
+            &self.sandbox_home.join(".local").join("state"),
             &self.sandbox_home.join("tmp"),
             &self.run_dir,
             &self.logs_dir,

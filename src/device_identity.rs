@@ -64,12 +64,26 @@ pub struct DeviceProfile {
     pub machine_id: String,
     pub boot_id: String,
     pub root_fs_uuid: String,
+    #[serde(default = "default_hardware_uuid")]
+    pub hardware_uuid: String,
+    #[serde(default = "default_mac_address")]
+    pub mac_address: String,
     pub cpu_model: String,
     pub cpu_cores: u32,
     pub mem_total_kb: u64,
     pub uptime_base_sec: u64,
     pub kernel_cmdline: String,
     pub proc_version: String,
+}
+
+fn default_hardware_uuid() -> String {
+    let mut rng = rand::thread_rng();
+    random_uuid_v4(&mut rng)
+}
+
+fn default_mac_address() -> String {
+    let mut rng = rand::thread_rng();
+    random_local_mac(&mut rng)
 }
 
 impl DeviceProfile {
@@ -86,6 +100,8 @@ impl DeviceProfile {
         let machine_id = random_hex_bytes(&mut rng, 16);
         let boot_id = random_uuid_v4(&mut rng);
         let root_fs_uuid = random_uuid_v4(&mut rng);
+        let hardware_uuid = random_uuid_v4(&mut rng);
+        let mac_address = random_local_mac(&mut rng);
 
         let cpu_cores = CPU_CORE_CHOICES[rng.gen_range(0..CPU_CORE_CHOICES.len())];
         let mem_total_kb = MEM_TOTAL_KB_CHOICES[rng.gen_range(0..MEM_TOTAL_KB_CHOICES.len())];
@@ -125,6 +141,8 @@ impl DeviceProfile {
             machine_id,
             boot_id,
             root_fs_uuid,
+            hardware_uuid,
+            mac_address,
             cpu_model,
             cpu_cores,
             mem_total_kb,
@@ -144,6 +162,8 @@ impl DeviceProfile {
             && self.machine_id.len() == 32
             && self.machine_id.bytes().all(|b| b.is_ascii_hexdigit())
             && self.boot_id.len() == 36
+            && self.hardware_uuid.len() == 36
+            && is_valid_mac_address(&self.mac_address)
             && self.cpu_cores >= 1
             && self.mem_total_kb >= 1_048_576
     }
@@ -349,6 +369,9 @@ pub fn load_or_create_profile(sandbox_home: &Path) -> Result<DeviceProfile> {
         if let Ok(raw) = fs::read_to_string(&path) {
             if let Ok(profile) = serde_json::from_str::<DeviceProfile>(&raw) {
                 if profile.is_valid() {
+                    if !raw.contains("\"mac_address\"") || !raw.contains("\"hardware_uuid\"") {
+                        let _ = save_profile(&path, &profile);
+                    }
                     return Ok(profile);
                 }
             }
@@ -406,6 +429,34 @@ fn random_hex_bytes<R: Rng>(rng: &mut R, len: usize) -> String {
     s
 }
 
+/// Generates a locally-administered unicast MAC address (bit 1 set, bit 0 clear: `52:54:00:xx:xx:xx`).
+fn random_local_mac<R: Rng>(rng: &mut R) -> String {
+    let b3: u8 = rng.r#gen();
+    let b4: u8 = rng.r#gen();
+    let b5: u8 = rng.r#gen();
+    format!("52:54:00:{:02x}:{:02x}:{:02x}", b3, b4, b5)
+}
+
+/// Validates a 6-octet colon-separated unicast MAC address (e.g. `52:54:00:12:34:56`).
+pub fn is_valid_mac_address(mac: &str) -> bool {
+    let parts: Vec<&str> = mac.trim().split(':').collect();
+    if parts.len() != 6 {
+        return false;
+    }
+    let mut octets = [0u8; 6];
+    for (idx, part) in parts.iter().enumerate() {
+        if part.len() != 2 {
+            return false;
+        }
+        let Ok(v) = u8::from_str_radix(part, 16) else {
+            return false;
+        };
+        octets[idx] = v;
+    }
+    // Reject multicast (LSB of first octet == 1), all-zero, or broadcast MACs
+    (octets[0] & 0x01) == 0 && !octets.iter().all(|&b| b == 0) && !octets.iter().all(|&b| b == 0xff)
+}
+
 fn random_uuid_v4<R: Rng>(rng: &mut R) -> String {
     let mut b = [0u8; 16];
     rng.fill(&mut b);
@@ -433,6 +484,9 @@ mod tests {
         assert_eq!(p.machine_id.len(), 32);
         assert_eq!(p.boot_id.len(), 36);
         assert_eq!(&p.boot_id[14..15], "4");
+        assert_eq!(p.hardware_uuid.len(), 36);
+        assert!(is_valid_mac_address(&p.mac_address));
+        assert!(p.mac_address.starts_with("52:54:00:"));
         assert_eq!(p.uid, 1000);
         assert_eq!(p.gid, 1000);
 
