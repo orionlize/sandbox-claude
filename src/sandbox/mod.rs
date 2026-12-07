@@ -1,4 +1,5 @@
 pub mod linux;
+pub mod linux_host;
 pub mod macos;
 pub mod macos_vm;
 #[cfg(target_os = "linux")]
@@ -138,6 +139,58 @@ fn push_unique(entries: &mut Vec<String>, path: PathBuf) {
     let s = path.to_string_lossy().into_owned();
     if !entries.iter().any(|e| e == &s) {
         entries.push(s);
+    }
+}
+
+/// Where [`PathLinkFarm`] directories are created inside the guest.
+const PATH_LINK_FARM_ROOT: &str = "/var/local/toolchains/links";
+/// Upper bound on repaired symlinks per launch, so a huge bin directory cannot balloon the
+/// `bwrap` argument list.
+const MAX_PATH_LINK_FIXES: usize = 256;
+
+/// Symlinks of a mounted `PATH` directory that would dangle inside the sandbox (their target is
+/// under the host home, which the guest only sees as a tmpfs, or at a remapped location), re-made
+/// in a small read-only directory placed right before that `PATH` entry.
+///
+/// Typical case: `~/.local/bin/claude -> /home/<user>/.local/share/claude/versions/<v>` or
+/// `~/.local/bin/sc -> /home/<user>/.local/bin/sandbox-claude`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathLinkFarm {
+    pub guest_dir: PathBuf,
+    /// `(file name, how to recreate it)`, sorted by name.
+    pub links: Vec<(String, LinkFix)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkFix {
+    /// The target is mounted elsewhere in the guest: symlink to that guest path.
+    Symlink(PathBuf),
+    /// The target is an executable file no mount exposes: bind just that file read-only.
+    BindFile(PathBuf),
+}
+
+/// Why the host file behind a broken `PATH` symlink must not be bound into the sandbox, if so.
+/// Only regular executables under the host home, outside credential stores and the data root,
+/// qualify.
+fn link_target_refusal(target: &Path, host_home: &Path, data_root: &Path) -> Option<&'static str> {
+    let canon_of = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let home = canon_of(host_home);
+    if !target.starts_with(&home) {
+        return Some("it is outside the host home");
+    }
+    if target.starts_with(canon_of(data_root)) {
+        return Some("it is inside sandbox-claude's data root");
+    }
+    if SENSITIVE_HOME_DIRS
+        .iter()
+        .any(|rel| target.starts_with(home.join(rel)))
+    {
+        return Some("it is inside a credential directory");
+    }
+    use std::os::unix::fs::PermissionsExt;
+    match fs::metadata(target) {
+        Ok(meta) if meta.is_file() && meta.permissions().mode() & 0o111 != 0 => None,
+        _ => Some("it is not an executable regular file"),
     }
 }
 
@@ -469,6 +522,108 @@ impl SandboxSpec {
             push_unique(&mut plan.entries, PathBuf::from(sys));
         }
         plan
+    }
+
+    /// Repairs symlinks in mounted `PATH` directories that would dangle inside the guest (see
+    /// [`PathLinkFarm`]). Each affected entry of `path_entries` gets its farm directory inserted
+    /// right before it, so command lookup order is unchanged; the farm only holds names that are
+    /// broken in the original directory anyway.
+    ///
+    /// `mounts` must be every read-only directory mount of the launch (toolchains + host `PATH`).
+    pub fn plan_path_link_farms(
+        &self,
+        mounts: &[ResolvedToolchainMount],
+        path_entries: &mut Vec<String>,
+        visible_roots: &[&str],
+    ) -> Vec<PathLinkFarm> {
+        let host_home = &self.host_home;
+        let hidden = |p: &Path| p.starts_with(host_home) || p.starts_with("/run/user");
+        // Guest path at which a canonical host path is reachable, if any.
+        let guest_of = |canon: &Path| -> Option<PathBuf> {
+            if let Some(m) = mounts
+                .iter()
+                .filter(|m| canon.starts_with(&m.host_path))
+                .max_by_key(|m| m.host_path.components().count())
+            {
+                return Some(match canon.strip_prefix(&m.host_path) {
+                    Ok(rel) if !rel.as_os_str().is_empty() => m.guest_path.join(rel),
+                    _ => m.guest_path.clone(),
+                });
+            }
+            (!hidden(canon) && visible_roots.iter().any(|r| canon.starts_with(r)))
+                .then(|| canon.to_path_buf())
+        };
+
+        let mut farms: Vec<(usize, PathLinkFarm)> = Vec::new();
+        let mut budget = MAX_PATH_LINK_FIXES;
+        for (pos, entry) in path_entries.iter().enumerate() {
+            let entry_path = Path::new(entry);
+            // Host directory behind this PATH entry (longest guest-path match).
+            let Some(mount) = mounts
+                .iter()
+                .filter(|m| entry_path.starts_with(&m.guest_path))
+                .max_by_key(|m| m.guest_path.components().count())
+            else {
+                continue;
+            };
+            let host_dir = match entry_path.strip_prefix(&mount.guest_path) {
+                Ok(rel) if !rel.as_os_str().is_empty() => mount.host_path.join(rel),
+                _ => mount.host_path.clone(),
+            };
+            let Ok(read) = fs::read_dir(&host_dir) else {
+                continue;
+            };
+            let mut dirents: Vec<_> = read
+                .flatten()
+                .take(4096)
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_symlink()))
+                .collect();
+            dirents.sort_by_key(|e| e.file_name());
+
+            let mut links = Vec::new();
+            for dirent in dirents {
+                if budget == 0 {
+                    break;
+                }
+                let Some(name) = dirent.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let link = dirent.path();
+                let (Ok(raw), Ok(canon)) = (fs::read_link(&link), fs::canonicalize(&link)) else {
+                    continue; // dangling on the host as well: nothing to repair
+                };
+                // Already resolves inside the guest: a relative link staying inside its mount,
+                // or an absolute link whose target is visible at the very same path.
+                let works = if raw.is_relative() {
+                    canon.starts_with(&mount.host_path)
+                } else {
+                    !hidden(&raw) && guest_of(&canon).as_deref() == Some(canon.as_path())
+                };
+                if works {
+                    continue;
+                }
+                let fix = if let Some(guest) = guest_of(&canon) {
+                    LinkFix::Symlink(guest)
+                } else if link_target_refusal(&canon, host_home, &self.paths.data_root).is_none() {
+                    LinkFix::BindFile(canon)
+                } else {
+                    // e.g. a target the backend hides on purpose (`/opt` while masking the OS).
+                    continue;
+                };
+                budget -= 1;
+                links.push((name, fix));
+            }
+            if !links.is_empty() {
+                let guest_dir = PathBuf::from(format!("{PATH_LINK_FARM_ROOT}/{}", farms.len()));
+                farms.push((pos, PathLinkFarm { guest_dir, links }));
+            }
+        }
+
+        // Insert each farm right before its PATH entry (back to front keeps indices valid).
+        for (pos, farm) in farms.iter().rev() {
+            path_entries.insert(*pos, farm.guest_dir.to_string_lossy().into_owned());
+        }
+        farms.into_iter().map(|(_, farm)| farm).collect()
     }
 
     /// Builds a scrubbed environment map containing ONLY safe terminal/locale vars,
@@ -1634,6 +1789,96 @@ mod tests {
         let plan = spec.map_host_path(&host_path, &toolchains, guest_home, roots, true);
         assert!(plan.mounts.is_empty());
         assert!(!plan.entries.iter().any(|e| e == "/var/local/toolchains/local/bin"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `~/.local/bin` symlinks pointing back into the host home (native `claude` install, `sc`,
+    /// links into other toolchains) would dangle under the remapped mount: they are re-made in a
+    /// link farm placed right before that `PATH` entry.
+    #[test]
+    fn dangling_path_symlinks_are_repaired_in_a_link_farm() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tmp("linkfarm");
+        let home = root.join("home");
+        let data = home.join(".local/share/sandbox-claude");
+        for d in [".local/bin", ".local/share/claude/versions", ".cargo/bin", ".ssh", "notes"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        fs::create_dir_all(&data).unwrap();
+        let host_home = fs::canonicalize(&home).unwrap();
+        let exe = |p: PathBuf| {
+            fs::write(&p, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let claude = exe(host_home.join(".local/share/claude/versions/2.1.0"));
+        exe(host_home.join(".local/bin/sandbox-claude"));
+        exe(host_home.join(".local/bin/herdr-core"));
+        exe(host_home.join(".cargo/bin/matugen"));
+        let key = exe(host_home.join(".ssh/helper"));
+        fs::write(host_home.join("notes/todo.txt"), "x").unwrap();
+        let bin = host_home.join(".local/bin");
+        symlink(&claude, bin.join("claude")).unwrap();
+        symlink(bin.join("sandbox-claude"), bin.join("sc")).unwrap();
+        symlink(host_home.join(".cargo/bin/matugen"), bin.join("matugen")).unwrap();
+        symlink("herdr-core", bin.join("hc")).unwrap(); // relative, inside the mount: fine
+        symlink("/usr/bin/env", bin.join("sysenv")).unwrap(); // visible system path: fine
+        symlink(&key, bin.join("secret")).unwrap(); // credential dir: never bound
+        symlink(host_home.join("notes/todo.txt"), bin.join("todo")).unwrap(); // not executable
+        symlink(host_home.join("gone"), bin.join("stale")).unwrap(); // dangling on host too
+
+        let mut spec = env_spec(None, None, false);
+        spec.host_home = host_home.clone();
+        spec.paths.data_root = data;
+        let mounts = vec![
+            ResolvedToolchainMount {
+                host_path: host_home.join(".cargo/bin"),
+                guest_path: PathBuf::from("/var/local/toolchains/cargo/bin"),
+                add_to_path: true,
+                env_hint: None,
+            },
+            ResolvedToolchainMount {
+                host_path: bin.clone(),
+                guest_path: PathBuf::from("/var/local/toolchains/local/bin"),
+                add_to_path: false,
+                env_hint: None,
+            },
+        ];
+        let mut entries = vec![
+            "/var/local/toolchains/cargo/bin".to_string(),
+            "/var/local/toolchains/local/bin".to_string(),
+            "/usr/bin".to_string(),
+        ];
+        let farms = spec.plan_path_link_farms(&mounts, &mut entries, &["/usr", "/bin"]);
+
+        assert_eq!(farms.len(), 1);
+        let farm = &farms[0];
+        assert_eq!(farm.guest_dir, PathBuf::from("/var/local/toolchains/links/0"));
+        assert_eq!(
+            farm.links,
+            vec![
+                ("claude".to_string(), LinkFix::BindFile(claude.clone())),
+                (
+                    "matugen".to_string(),
+                    LinkFix::Symlink(PathBuf::from("/var/local/toolchains/cargo/bin/matugen"))
+                ),
+                (
+                    "sc".to_string(),
+                    LinkFix::Symlink(PathBuf::from("/var/local/toolchains/local/bin/sandbox-claude"))
+                ),
+            ]
+        );
+        // The farm sits right before the directory it repairs; lookup order is otherwise kept.
+        assert_eq!(
+            entries,
+            [
+                "/var/local/toolchains/cargo/bin",
+                "/var/local/toolchains/links/0",
+                "/var/local/toolchains/local/bin",
+                "/usr/bin",
+            ]
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

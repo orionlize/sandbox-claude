@@ -11,7 +11,7 @@
 //! - which workspace a scope belongs to (`<scope>/sandbox.json`, refreshed on every launch), and
 //! - which live sessions currently use a scope (`<run_dir>/session-<pid>.json`, removed on exit),
 //!
-//! which is what `sc sandbox list|info|rm|prune` needs to report usage and to refuse deleting a
+//! which is what `sc sandbox list|info|rm` needs to report usage and to refuse deleting a
 //! scope that is still in use.
 
 use crate::control::pid_is_alive;
@@ -34,6 +34,14 @@ pub const SESSION_FILE_SUFFIX: &str = ".json";
 
 /// Prefix of the hidden `sc login` staging directories under `pools/`.
 pub const STAGING_DIR_PREFIX: &str = ".login-staging-";
+
+/// Hidden per-process directories under `pools/` left behind when their process died:
+/// `sc login` staging and `sc sandbox rm` account-pool resets.
+const TRANSIENT_DIR_PREFIXES: &[&str] = &[
+    STAGING_DIR_PREFIX,
+    crate::account::RESET_FRESH_PREFIX,
+    crate::account::RESET_TRASH_PREFIX,
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopeKind {
@@ -358,7 +366,16 @@ pub fn read_meta(path: &Path) -> Option<SandboxMeta> {
     serde_json::from_str::<SandboxMeta>(&raw).ok()
 }
 
-/// Hidden `sc login` staging directories whose owning process is gone.
+/// Best-effort removal of the hidden per-process directories under `pools/` whose process died
+/// mid-way (`sc login` staging, `sc sandbox rm` account-pool resets). Run automatically by the
+/// commands that create them; directories of live processes are never touched.
+pub fn clean_stale_transient_dirs(data_root: &Path) {
+    for dir in stale_staging_dirs(data_root) {
+        let _ = crate::paths::remove_dir_all_force(&dir);
+    }
+}
+
+/// Hidden per-process directories under `pools/` whose owning process is gone.
 pub fn stale_staging_dirs(data_root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(data_root.join(ScopeKind::Shared.root_dir())) else {
@@ -374,8 +391,9 @@ pub fn stale_staging_dirs(data_root: &Path) -> Vec<PathBuf> {
         let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
             continue;
         };
-        let Some(pid) = name
-            .strip_prefix(STAGING_DIR_PREFIX)
+        let Some(pid) = TRANSIENT_DIR_PREFIXES
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
             .and_then(|s| s.parse::<u32>().ok())
         else {
             continue;

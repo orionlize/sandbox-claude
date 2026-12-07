@@ -222,6 +222,40 @@ fn ensure_nested_sandbox_disabled(claude_config_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `fs::remove_dir_all` that also deletes trees containing directories the owner cannot write
+/// or list: overlayfs `work/work` dirs (created mode `000`), read-only dirs a sandboxed program
+/// unpacked, Go module caches, ... On a permission error it adds `u+rwx` to every directory in
+/// the tree (never following symlinks, so nothing outside `path` is touched) and retries.
+pub fn remove_dir_all_force(path: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            make_tree_owner_writable(path);
+            fs::remove_dir_all(path)
+        }
+        other => other,
+    }
+}
+
+fn make_tree_owner_writable(dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                make_tree_owner_writable(&entry.path());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,5 +293,29 @@ mod tests {
             custom,
             PathBuf::from("/tmp/sandbox-claude-test-egress.log")
         );
+    }
+
+    #[test]
+    fn remove_dir_all_force_deletes_unwritable_directories() {
+        let root = std::env::temp_dir().join(format!("sc-rmforce-{}", std::process::id()));
+        let locked = root.join("overlay/work/work");
+        let ro = root.join("home/tmp/pkg");
+        fs::create_dir_all(locked.join("inner")).unwrap();
+        fs::create_dir_all(&ro).unwrap();
+        fs::write(ro.join("file"), "x").unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // A symlink to an outside directory must not get its permissions changed.
+        let outside = std::env::temp_dir().join(format!("sc-rmforce-out-{}", std::process::id()));
+        fs::create_dir_all(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o555)).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+
+        remove_dir_all_force(&root).unwrap();
+        assert!(!root.exists());
+        let mode = fs::metadata(&outside).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o555);
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(&outside);
     }
 }

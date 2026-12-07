@@ -143,18 +143,22 @@ sandbox-claude 就是为解决这些问题而写的，设计上坚持四条原�
 
 ### 5. 设备指纹隐藏与持久化虚拟设备画像（`[privacy]`，默认全开）
 
-- 每个账号池自动生成并持久化一份逼真、自洽的虚拟设备身份 `pools/<账号>/device-profile.json`（0600）：hostname、用户名、UID/GID `1000`、`machine-id`、`boot_id`、根分区 UUID、MAC、CPU 型号与核数、内存、uptime、`/proc/cmdline`、`/proc/version`。同一账号跨会话画像稳定，多账号互不关联。
-- 沙盒内通过 `bwrap --ro-bind-data` **内存直注**（零临时文件、不泄露宿主机路径）屏蔽 / 伪造：UTS `hostname`、虚拟 UID/GID、`/etc/machine-id`、`/var/lib/dbus/machine-id`、`/etc/hostname`、`/etc/hosts`、`/etc/passwd`、`/etc/group`、`/etc/subuid`、`/etc/subgid`、`/etc/fstab`、`/etc/crypttab`、`/proc/sys/kernel/random/boot_id`、`/proc/cmdline`、`/proc/version`、`/proc/cpuinfo`（与当前架构一致）、`/proc/meminfo`、`/proc/uptime`。
+- 每个账号池自动生成并持久化一份虚拟设备身份 `pools/<账号>/device-profile.json`（0600）：hostname、用户名、UID/GID `1000`、`machine-id`、`boot_id`、根分区 UUID、MAC（CPU 型号 / 核数 / 内存只用于 macOS MicroVM 的规格）。同一账号跨会话画像稳定，多账号互不关联；宿主机重启后 `boot_id` 也会换新（和真机一样），而不是一个永远不变的 `boot_id`。
+- **原则：只伪造沙盒里没有别的途径能核对的值，系统调用本来就能读到的值保持真实。** 自相矛盾的伪造（比如 `/proc/meminfo` 说 64 GiB、`sysinfo(2)` 说 16 GiB）本身就是比真实值更强的指纹。
+- 沙盒内通过 `bwrap --ro-bind-data` **内存直注**（零临时文件、不泄露宿主机路径）屏蔽 / 伪造：UTS `hostname`、虚拟 UID/GID、`/etc/machine-id`、`/var/lib/dbus/machine-id`、`/etc/hostname`、`/etc/hosts`、`/etc/passwd`、`/etc/group`、`/etc/subuid`、`/etc/subgid`、`/etc/fstab`（文件系统类型 / btrfs 子卷与 mountinfo 一致）、`/etc/crypttab`、`/proc/sys/kernel/random/boot_id`；`/proc/version` 与 `/proc/cmdline` 按**真实运行的内核**（`uname -r` 无法伪造）生成，只替换编译者 `user@host` 和根分区 UUID。
+- 隐藏硬件清单（`mask_hardware_info`）：`/proc/asound`、`/proc/bus`（输入设备名会直接暴露机型，如 `MacBookPro17,1 Touch Bar`）、`/proc/driver`、`/proc/irq`、`/proc/scsi`、`/proc/acpi` 盖上空的只读 tmpfs；`/proc/modules`、`kallsyms`、`config.gz`、`iomem`、`ioports`、`misc`、`fb`、`consoles`、`mtd`、`timer_list`、`sched_debug` 置空，`/proc/interrupts` 只留 CPU 表头；`/proc/partitions`、`/proc/diskstats` 只保留可见挂载背后的设备（及其父盘），其余分区布局（如 Apple Silicon 的 iBoot / macOS / 恢复分区）不再可见。
+- **不伪造**：CPU 型号与核数（`MIDR_EL1` / `CPUID`、`sched_getaffinity` 能读到真实值）、内存总量（`sysinfo(2)`、`sysconf(_SC_PHYS_PAGES)`）、uptime（`CLOCK_BOOTTIME`、`/proc/stat` 的 `btime`）、内核版本（`uname(2)`）。这些熵很低，但自编内核的 release 字符串比较少见，介意的话换发行版内核。
 - 隐藏沙盒特征：不注入 `SANDBOX_CLAUDE_*` 环境变量，内部入口挂到中性路径 `/run/bin/...`；当前项目重映射为 `/workspace/<目录名>`、宿主机 `$HOME` 工具链重映射至 `/var/local/toolchains/`，避免宿主机真实用户名出现在 `PWD` / `PATH`。
 - 随时查看或轮换：`sc account identity [账号名] [--rotate]`。
 - **轮换后自动迁移沙盒 HOME 引用**：虚拟用户名一变，沙盒 HOME 的挂载点就从 `/home/<旧用户>` 变成 `/home/<新用户>`，而沙盒里装过的东西仍指向旧路径（例如 Claude Code 安装器留下的绝对符号链接 `~/.local/bin/claude -> /home/adam/.local/share/claude/versions/…`），新用户会看到悬空链接、什么都访问不了。轮换时（以及每次启动沙盒时）会自动把沙盒 HOME 内指向旧 guest HOME 的绝对符号链接与纯文本配置/状态文件重写到新 guest HOME。已应用的 guest HOME 记录在 `pools/<账号>/guest-home.state`，一致时零开销跳过。二进制 / >4 MiB 文件、`.git` 目录以及把旧路径编码进**文件名**的缓存条目（如 nvim 的 `%2fhome%2f…luac`）不改动，会自行重建。
-- 未伪造：`/etc/os-release`（宿主文件只读）、`/sys`、DMI / SMBIOS。
+- 未伪造：`/etc/os-release`（宿主文件只读）、DMI / SMBIOS（沙盒里本来就没有 `/sys`）。
+- ⚠️ **`statfs(2)` 的 `f_fsid`**：btrfs / ext4 的 `f_fsid` 由真实文件系统 UUID 推导而来，`stat -f /usr` 就能读到，而且在不重新格式化的前提下一直不变。这同样是内核行为，`bwrap` 改写不了。
 - ⚠️ **`/proc/self/mountinfo` 会暴露绑定挂载的源路径**：显示的是源目录在其所在文件系统内的路径（如 btrfs 上的 `/@home/<真实用户名>/...`），与挂到哪、中间转绑几次无关。`/workspace/<名>` 与 `/var/local/toolchains` 的重映射只隐藏 `PWD` / `PATH`，挡不住读 mountinfo。`sc doctor` 的 `Mountinfo paths` 一项会列出当前目录启动时所有暴露宿主用户的挂载源；开启设备隐私时启动也会提示一行。这是内核行为，沙盒内无法屏蔽或改写；只有挂载源（解析符号链接后）本身不在 `$HOME` 下、不含用户名时才不会暴露。
 
 ### 6. 运维与可观测
 
 - `sc doctor`：检查 OS / 架构、配置文件、代理目录、`.claude` 作用域与账号、沙盒语言 / 时区、生效挂载、沙盒后端（`bwrap`）、`/dev/net/tun`、设备隐私开关、`claude` 可执行文件、独立出口配置、已安装的 Sidecar 内核与 Sidecar 配置（任一项不通过则退出码为 1）。
-- `sc sandbox list | info | rm | prune`：统一管理所有沙盒作用域——shared 账号池 `shared:<pool>`（`pools/<pool>/home`）与 isolated 单项目沙盒 `isolated:<id>`（`sandboxes/<id>/home`）。`list` 给出作用域、类型、虚拟用户名、占用大小、最近使用、是否有活跃会话与所属工作区（`--json` 机器可读）；`info` 展开路径、占用、虚拟设备画像、生效 guest `$HOME`、残留的旧 guest HOME 引用、Claude 账号登录状态与活跃会话；`rm` 只接受 `pools/` 与 `sandboxes/` 的直接子目录（拒绝符号链接与隐藏 staging 目录），作用域仍有会话在用或它是默认账号池时默认拒绝（`--force` 覆盖），macOS MicroVM 还会顺带 `limactl delete` 对应实例；`prune` 清理进程已退出的 `pools/.login-staging-<pid>` 与工作区已消失的 isolated 沙盒（`--dry-run` 只报告），作用域在用或无工作区记录时跳过。作用域 ↔ 工作区记录在 `<作用域>/sandbox.json`，活跃会话登记在 `run/session-<pid>.json`（退出即删，进程已死则自动清理）。
+- `sc sandbox list | info | rm`：统一管理所有沙盒作用域——shared 账号池 `shared:<pool>`（`pools/<pool>/home`）与 isolated 单项目沙盒 `isolated:<id>`（`sandboxes/<id>/home`）。`list` 给出作用域、类型、虚拟用户名、占用大小、最近使用、是否有活跃会话与所属工作区（已不存在的工作区标记为 `(gone)`；`--json` 机器可读）；`info` 展开路径、占用、虚拟设备画像、生效 guest `$HOME`、残留的旧 guest HOME 引用、Claude 账号登录状态与活跃会话；`rm` 只接受 `pools/` 与 `sandboxes/` 的直接子目录（拒绝符号链接与隐藏 staging 目录），作用域仍有会话在用时默认拒绝（`--force` 覆盖），且从不删除账号：`shared:<pool>` 只重置沙盒环境、保留登录 / settings.json / 会话与输入历史，`isolated:<id>` 删除前先把其中的登录保存为账号；macOS MicroVM 还会顺带 `limactl delete` 对应实例。`sc login` 或 `sc sandbox` 中途被强杀留下的隐藏临时目录会在下次运行这两类命令时自动清理。作用域 ↔ 工作区记录在 `<作用域>/sandbox.json`，活跃会话登记在 `run/session-<pid>.json`（退出即删，进程已死则自动清理）。
 - `sc net status | up | down | reload | restart | cut | resume`：共享出口状态查询、启停、热重载、紧急断网与恢复。
 - `sc logs [--blocked] [--killswitch] [-n N] [--no-follow]`：实时查看放行 / 拦截 / 熔断日志（默认持续跟随）。
 - `sc init [--force]`：生成带逐字段中文注释的 `config.toml` 与全套代理示例模板。
@@ -285,8 +289,8 @@ sc sandbox                           # 列出所有沙盒作用域（别名：sa
 sc sandbox list --json               # 机器可读输出
 sc sandbox info shared:default       # 详情：路径 / 占用 / 虚拟身份 / 残留旧引用 / 活跃会话
 sc sandbox info ~/projects/my-app    # 也可直接给工作区路径（定位其 isolated 沙盒）
-sc sandbox rm isolated:my-app-1a2b3c4d   # 删除（有会话在用、或默认账号池时默认拒绝，--force 覆盖）
-sc sandbox prune --dry-run           # 清理遗留登录 staging 目录 + 工作区已消失的 isolated 沙盒
+sc sandbox rm isolated:my-app-1a2b3c4d   # 删除 isolated 沙盒；其中的 Claude 登录先保存为账号（已有同一账号则只合并会话历史）
+sc sandbox rm shared:default         # 重置账号池的沙盒环境：清空 HOME / 缓存 / 虚拟设备身份，保留账号（登录、settings.json、会话与输入历史）
 
 # 共享出口守护进程
 sc net status                       # 共享 TUN 出口状态与已接入沙盒数

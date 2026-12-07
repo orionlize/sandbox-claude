@@ -354,7 +354,9 @@ pub struct PrivacyConfig {
     /// `/etc/fstab`, `/etc/crypttab`, `/etc/machine-info`, `/etc/mailname`, `/etc/ssh`,
     /// `/proc/sys/kernel/random/boot_id`, `/proc/cmdline`, and `/proc/version`.
     pub mask_os_identity: bool,
-    /// Spoof `/proc/cpuinfo`, `/proc/meminfo`, and `/proc/uptime` using the account's virtual profile.
+    /// Hide hardware inventories in `/proc` (input devices, sound cards, PCI/SCSI buses, IRQs,
+    /// modules, kallsyms, iomem, kernel config) and trim `/proc/partitions` / `/proc/diskstats`
+    /// to the devices backing visible mounts. CPU / RAM / uptime stay real: syscalls reveal them.
     pub mask_hardware_info: bool,
     /// Omit `SANDBOX_CLAUDE_*` marker env vars and mount internal binaries at neutral guest paths.
     pub hide_sandbox_markers: bool,
@@ -1401,7 +1403,8 @@ enabled = {privacy_enabled}
 # /etc/crypttab、/etc/ssh(空 tmpfs)、/proc/sys/kernel/random/boot_id、/proc/cmdline、/proc/version
 mask_os_identity = {privacy_mask_os_identity}
 
-# 伪造硬件与运行态 proc 信息：/proc/cpuinfo（与当前架构一致）、/proc/meminfo、/proc/uptime
+# 隐藏硬件清单：/proc 下的输入设备、声卡、PCI/SCSI、中断、内核模块、kallsyms、iomem、内核配置；
+# /proc/partitions 与 diskstats 只保留可见挂载背后的设备。CPU / 内存 / uptime 保持真实（系统调用本来就能读到，伪造只会自相矛盾）
 mask_hardware_info = {privacy_mask_hardware_info}
 
 # 隐藏沙盒特征：不注入 SANDBOX_CLAUDE_* 环境变量，并将内部入口挂载到中性路径（/run/bin/...）

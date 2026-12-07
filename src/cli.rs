@@ -246,20 +246,16 @@ pub enum SandboxAction {
         #[arg(long)]
         json: bool,
     },
-    /// Delete a sandbox scope (refuses while a session is using it unless --force)
+    /// Delete a sandbox scope (refuses while a session is using it unless --force). The Claude
+    /// account is never deleted: a `shared:<account>` pool keeps its login, settings and history,
+    /// an isolated sandbox's login is saved as an account first (`sc account rm` deletes accounts)
     #[command(alias = "remove", alias = "delete")]
     Rm {
         /// `shared:<pool>` / `isolated:<id>`, a bare pool/sandbox name, or a workspace path
         scope: String,
-        /// Delete even when sessions are running / it is the default account pool
+        /// Delete even when sessions are running
         #[arg(long)]
         force: bool,
-    },
-    /// Remove leftover `sc login` staging dirs and isolated sandboxes whose workspace is gone
-    Prune {
-        /// Only report what would be removed
-        #[arg(long)]
-        dry_run: bool,
     },
 }
 

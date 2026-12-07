@@ -561,6 +561,7 @@ async fn run_login_command(
         && cfg.claude.shared
         && account::inspect_account(&root, &chosen_account, &chosen_account).logged_in;
 
+    sandbox_registry::clean_stale_transient_dirs(&root);
     let (paths, staging_root) = if use_staging {
         let current_info = account::inspect_account(&root, &chosen_account, &chosen_account);
         eprintln!(
@@ -959,9 +960,12 @@ async fn run_account_command(
             println!("  hardware uuid: {}", profile.hardware_uuid);
             println!("  mac address:   {}", profile.mac_address);
             println!("  rootfs uuid:   {}", profile.root_fs_uuid);
-            println!("  cpu:           {} ({} cores)", profile.cpu_model, profile.cpu_cores);
             println!(
-                "  memory:        {} KiB (~{} GiB)",
+                "  cpu (MicroVM): {} ({} cores)",
+                profile.cpu_model, profile.cpu_cores
+            );
+            println!(
+                "  memory (MicroVM): {} KiB (~{} GiB)",
                 profile.mem_total_kb,
                 (profile.mem_total_kb + 524_288) / 1_048_576
             );
@@ -1104,6 +1108,7 @@ async fn run_sandbox_command(cfg: &Config, action: Option<SandboxAction>) -> Res
     let run_dir = root.join("run");
     let default_pool = paths::sanitize_name(&cfg.claude.pool);
     let sessions = collect_active_sessions(&run_dir).await;
+    sandbox_registry::clean_stale_transient_dirs(&root);
 
     match action.unwrap_or(SandboxAction::List { json: false }) {
         SandboxAction::List { json } => {
@@ -1141,7 +1146,13 @@ async fn run_sandbox_command(cfg: &Config, action: Option<SandboxAction>) -> Res
                     .unwrap_or_else(|| "-".to_string());
                 let workspace = scope
                     .meta()
-                    .map(|m| m.workspace)
+                    .map(|m| {
+                        if std::path::Path::new(&m.workspace).exists() {
+                            m.workspace
+                        } else {
+                            format!("{} (gone)", m.workspace)
+                        }
+                    })
                     .unwrap_or_else(|| "-".to_string());
                 rows.push([
                     format!("{}{}", if is_default { "*" } else { " " }, scope.label()),
@@ -1200,7 +1211,7 @@ async fn run_sandbox_command(cfg: &Config, action: Option<SandboxAction>) -> Res
             );
             println!("* = default account pool (`[claude] pool`)");
             println!(
-                "Details: `sc sandbox info <scope>` · delete: `sc sandbox rm <scope>` · clean up: `sc sandbox prune`"
+                "Details: `sc sandbox info <scope>` · delete: `sc sandbox rm <scope>`"
             );
             Ok(0)
         }
@@ -1294,7 +1305,7 @@ async fn run_sandbox_command(cfg: &Config, action: Option<SandboxAction>) -> Res
                     println!("  machine-id:      {}", p.machine_id);
                     println!("  mac address:     {}", p.mac_address);
                     println!(
-                        "  cpu / memory:    {} ({} cores) / {} KiB",
+                        "  MicroVM cpu/mem: {} ({} cores) / {} KiB",
                         p.cpu_model, p.cpu_cores, p.mem_total_kb
                     );
                     if let Some(home) = &guest_home {
@@ -1362,124 +1373,73 @@ async fn run_sandbox_command(cfg: &Config, action: Option<SandboxAction>) -> Res
                         .join(", ")
                 );
             }
-            let is_default = scope.kind == sandbox_registry::ScopeKind::Shared
-                && scope.name == default_pool;
-            if is_default && !force {
-                anyhow::bail!(
-                    "refusing to remove the default account pool `{label}` (switch default via `sc account use <other>` first, or pass --force)"
-                );
-            }
-            if scope.kind == sandbox_registry::ScopeKind::Shared {
-                eprintln!(
-                    "[sandbox-claude] note: removing a shared pool also deletes the Claude account login state stored in it (same as `sc account rm`)."
-                );
-            }
-
             let usage = scope.usage();
             remove_lima_instance_best_effort(cfg, &scope);
-            std::fs::remove_dir_all(&scope.dir).with_context(|| {
+
+            // A shared pool is also a Claude account: only its sandbox environment goes, the
+            // login stays (`sc account rm` deletes the account itself).
+            if scope.kind == sandbox_registry::ScopeKind::Shared {
+                let outcome = account::reset_pool_sandbox(&scope.dir)?;
+                let after = sandbox_registry::dir_usage(&scope.dir);
+                println!(
+                    "Removed sandbox {label} ({} freed) -> {}",
+                    sandbox_registry::format_bytes(usage.bytes.saturating_sub(after.bytes)),
+                    scope.dir.display()
+                );
+                if outcome.kept_login {
+                    println!(
+                        "Kept Claude account `{}` ({}): the next session starts a fresh sandbox already logged in.",
+                        scope.name,
+                        account::inspect_pool_dir(&scope.dir, &scope.name, false).display_identity()
+                    );
+                } else {
+                    println!(
+                        "Account `{}` has no Claude login; it stays registered (delete it with `sc account rm {}`).",
+                        scope.name, scope.name
+                    );
+                }
+                if let Some((dir, err)) = outcome.leftover {
+                    eprintln!(
+                        "[sandbox-claude] warning: could not delete the old sandbox files at {} ({err}); the next `sc sandbox` command retries",
+                        dir.display()
+                    );
+                }
+                return Ok(0);
+            }
+
+            // An isolated sandbox holds its own login: keep it as an account first.
+            let saved = account::save_isolated_login(&root, &scope.dir, &cfg.claude.pool)
+                .context("kept the sandbox: its Claude account could not be saved")?;
+            crate::paths::remove_dir_all_force(&scope.dir).with_context(|| {
                 format!("failed to remove sandbox scope directory {}", scope.dir.display())
             })?;
+            report_isolated_login(&saved);
             println!(
                 "Removed {label} ({}, {} file(s)) -> {}",
                 sandbox_registry::format_bytes(usage.bytes),
                 usage.files,
                 scope.dir.display()
             );
-            if is_default {
-                println!(
-                    "Hint: `{label}` was the default account pool; run `sc account use <other>` or `sc login`."
-                );
-            }
             Ok(0)
         }
 
-        SandboxAction::Prune { dry_run } => {
-            let mut removed = 0usize;
-            let mut freed = 0u64;
-            let mut skipped: Vec<String> = Vec::new();
+    }
+}
 
-            for dir in sandbox_registry::stale_staging_dirs(&root) {
-                let usage = sandbox_registry::dir_usage(&dir);
-                if dry_run {
-                    println!(
-                        "would remove leftover login staging {} ({})",
-                        dir.display(),
-                        sandbox_registry::format_bytes(usage.bytes)
-                    );
-                } else {
-                    std::fs::remove_dir_all(&dir).with_context(|| {
-                        format!("failed to remove staging directory {}", dir.display())
-                    })?;
-                    println!(
-                        "removed leftover login staging {} ({})",
-                        dir.display(),
-                        sandbox_registry::format_bytes(usage.bytes)
-                    );
-                }
-                removed += 1;
-                freed = freed.saturating_add(usage.bytes);
-            }
-
-            for scope in sandbox_registry::discover_scopes(&root)? {
-                if scope.kind != sandbox_registry::ScopeKind::Isolated {
-                    continue;
-                }
-                let label = scope.label();
-                if !sessions_of(&sessions, &label).is_empty() {
-                    skipped.push(format!("{label}: in use by a live session"));
-                    continue;
-                }
-                let Some(meta) = scope.meta() else {
-                    skipped.push(format!(
-                        "{label}: no recorded workspace (delete explicitly with `sc sandbox rm {label}`)"
-                    ));
-                    continue;
-                };
-                if std::path::Path::new(&meta.workspace).exists() {
-                    continue;
-                }
-
-                let usage = scope.usage();
-                if dry_run {
-                    println!(
-                        "would remove orphaned {label} (workspace {} is gone, {})",
-                        meta.workspace,
-                        sandbox_registry::format_bytes(usage.bytes)
-                    );
-                } else {
-                    sandbox_registry::ensure_removable(&root, &scope)?;
-                    std::fs::remove_dir_all(&scope.dir).with_context(|| {
-                        format!("failed to remove sandbox scope directory {}", scope.dir.display())
-                    })?;
-                    println!(
-                        "removed orphaned {label} (workspace {} is gone, {})",
-                        meta.workspace,
-                        sandbox_registry::format_bytes(usage.bytes)
-                    );
-                }
-                removed += 1;
-                freed = freed.saturating_add(usage.bytes);
-            }
-
-            for line in &skipped {
-                println!("skipped {line}");
-            }
-            if removed == 0 {
-                println!("Nothing to prune.");
-            } else if dry_run {
-                println!(
-                    "Would remove {removed} directory(ies), freeing {} (re-run without --dry-run).",
-                    sandbox_registry::format_bytes(freed)
-                );
-            } else {
-                println!(
-                    "Removed {removed} directory(ies), freed {}.",
-                    sandbox_registry::format_bytes(freed)
-                );
-            }
-            Ok(0)
-        }
+/// Tells the user where the Claude account of a deleted isolated sandbox went.
+fn report_isolated_login(outcome: &account::IsolatedLoginOutcome) {
+    match outcome {
+        account::IsolatedLoginOutcome::NotLoggedIn => {}
+        account::IsolatedLoginOutcome::SavedAsNewAccount { account, identity } => println!(
+            "Saved the sandbox's Claude login as account `{account}` ({identity}); use it with `sc --account {account}` or `sc account use {account}`."
+        ),
+        account::IsolatedLoginOutcome::MergedIntoExistingAccount {
+            account,
+            identity,
+            merged_files,
+        } => println!(
+            "Claude account ({identity}) is already saved as `{account}`; kept it and merged {merged_files} session history file(s) into it."
+        ),
     }
 }
 
@@ -1716,7 +1676,7 @@ async fn run_sandboxed_session(
 ) -> Result<i32> {
     let pid = std::process::id();
 
-    // `sc sandbox list|info|rm|prune` needs to know which scope a live session uses and which
+    // `sc sandbox list|info|rm` needs to know which scope a live session uses and which
     // workspace a scope belongs to; both are refreshed here and cleaned up when the session ends.
     let _session_registration = sandbox_registry::SessionRegistration::register(
         &paths.run_dir,

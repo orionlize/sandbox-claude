@@ -1217,6 +1217,7 @@ mod tests {
             gid: 1000,
             machine_id: "0123456789abcdef0123456789abcdef".into(),
             boot_id: "11111111-2222-4333-8444-555555555555".into(),
+            boot_id_btime: None,
             root_fs_uuid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
             hardware_uuid: "99999999-8888-4777-8666-555555555555".into(),
             mac_address: "52:54:00:11:22:33".into(),

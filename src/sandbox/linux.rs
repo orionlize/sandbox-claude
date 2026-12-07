@@ -1,6 +1,6 @@
 use crate::config::{MountMode, SandboxNetStack};
 use crate::paths::sanitize_name;
-use crate::sandbox::{SandboxSpec, SandboxTarget};
+use crate::sandbox::{LinkFix, PathLinkFarm, ResolvedToolchainMount, SandboxSpec, SandboxTarget};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -219,8 +219,41 @@ fn mount_whitelisted_etc(
     }
 }
 
-/// Appends all Plan-A Linux device fingerprint masking & injection mounts (`ro_bind_data` overrides
-/// for `/etc/*`, `/var/lib/dbus/machine-id`, and `/proc/*`).
+/// `/proc` directories that only inventory the machine's hardware (sound cards named after the
+/// board, input devices named after the model, PCI / SCSI devices, per-IRQ and driver state).
+/// Covered with an empty read-only tmpfs, like Docker's masked paths.
+const MASKED_PROC_DIRS: &[&str] = &[
+    "/proc/asound",
+    "/proc/bus",
+    "/proc/driver",
+    "/proc/irq",
+    "/proc/scsi",
+    "/proc/acpi",
+];
+
+/// `/proc` files that list hardware, loaded drivers or the kernel build: replaced by empty
+/// (header-only where tools expect one) contents.
+const BLANKED_PROC_FILES: &[(&str, &str)] = &[
+    ("/proc/modules", ""),
+    ("/proc/kallsyms", ""),
+    ("/proc/config.gz", ""),
+    ("/proc/iomem", ""),
+    ("/proc/ioports", ""),
+    ("/proc/misc", ""),
+    ("/proc/fb", ""),
+    ("/proc/consoles", ""),
+    ("/proc/timer_list", ""),
+    ("/proc/sched_debug", ""),
+    ("/proc/mtd", "dev:    size   erasesize  name\n"),
+];
+
+/// Appends all Linux device fingerprint masking & injection mounts (`ro_bind_data` overrides
+/// for `/etc/*`, `/var/lib/dbus/machine-id` and `/proc/*`, plus empty tmpfs over hardware
+/// inventories in `/proc`).
+///
+/// Rule: replace only what nothing else in the sandbox can confirm or contradict, and mirror
+/// what an unmaskable source (syscalls, CPU instructions, `/proc/self/mountinfo`) reveals anyway;
+/// see [`super::linux_host`]. Must run after `--proc /proc` has been added to `pre_args`.
 fn append_privacy_mounts(
     spec: &SandboxSpec,
     guest_shell: &str,
@@ -228,14 +261,22 @@ fn append_privacy_mounts(
     pre_args: &mut Vec<String>,
     ro_bind_data: &mut Vec<(String, String)>,
 ) {
+    use super::linux_host;
+
     let privacy = &spec.config.privacy;
     if !privacy.enabled {
         return;
     }
 
+    let mountinfo = linux_host::read_host_mountinfo();
+    // `/` inside the sandbox is a tmpfs; the host file system it shows through `/usr` is what
+    // `/proc/self/mountinfo` exposes, so that is the "root file system" to stay consistent with.
+    let host_root = linux_host::covering_mount(&mountinfo, Path::new("/usr")).cloned();
+
     // 1. OS identity files
     if privacy.mask_os_identity {
         if let Some(profile) = &spec.device_profile {
+            let fstab = profile.render_fstab(host_root.as_ref());
             if using_whitelisted_etc {
                 // `/etc` is a fresh writable tmpfs, so every synthetic file can be injected cleanly
                 // without needing a pre-existing host file (and no host `/etc/passwd-`, `/etc/systemd`,
@@ -247,7 +288,7 @@ fn append_privacy_mounts(
                 ro_bind_data.push(("/etc/group".into(), profile.render_group()));
                 ro_bind_data.push(("/etc/subuid".into(), profile.render_subid()));
                 ro_bind_data.push(("/etc/subgid".into(), profile.render_subid()));
-                ro_bind_data.push(("/etc/fstab".into(), profile.render_fstab()));
+                ro_bind_data.push(("/etc/fstab".into(), fstab));
                 ro_bind_data.push(("/etc/crypttab".into(), "# /etc/crypttab\n".into()));
             } else {
                 if Path::new("/etc/ssh").is_dir() {
@@ -261,7 +302,7 @@ fn append_privacy_mounts(
                     ("/etc/group", profile.render_group()),
                     ("/etc/subuid", profile.render_subid()),
                     ("/etc/subgid", profile.render_subid()),
-                    ("/etc/fstab", profile.render_fstab()),
+                    ("/etc/fstab", fstab),
                     ("/etc/crypttab", "# /etc/crypttab\n".to_string()),
                     ("/etc/machine-info", String::new()),
                     ("/etc/mailname", profile.render_hostname()),
@@ -280,31 +321,69 @@ fn append_privacy_mounts(
                 profile.render_machine_id(),
             ));
 
-            let proc_identity_overrides: [(&str, String); 3] = [
-                ("/proc/sys/kernel/random/boot_id", profile.render_boot_id()),
-                ("/proc/cmdline", profile.render_cmdline()),
-                ("/proc/version", profile.render_proc_version()),
-            ];
-            for (path, content) in proc_identity_overrides {
-                if Path::new(path).exists() {
-                    ro_bind_data.push((path.to_string(), content));
+            if Path::new("/proc/sys/kernel/random/boot_id").exists() {
+                ro_bind_data.push((
+                    "/proc/sys/kernel/random/boot_id".to_string(),
+                    profile.render_boot_id(),
+                ));
+            }
+            // `uname(2)` cannot be faked from here, so `/proc/version` and `/proc/cmdline` name
+            // the kernel that is really running (minus the build user@host and real root UUID).
+            if let Some(kernel) = linux_host::HostKernel::read() {
+                ro_bind_data.push(("/proc/version".to_string(), kernel.render_proc_version()));
+                if Path::new("/proc/cmdline").exists() {
+                    ro_bind_data.push((
+                        "/proc/cmdline".to_string(),
+                        profile.render_cmdline(&kernel.release, host_root.as_ref()),
+                    ));
                 }
             }
         }
     }
 
-    // 2. Hardware / runtime proc specs (`/proc/cpuinfo`, `/proc/meminfo`, `/proc/uptime`)
+    // 2. Hardware inventory. CPU model / count, RAM size and uptime are deliberately NOT faked:
+    // `MIDR_EL1` / `CPUID`, `sched_getaffinity`, `sysinfo` and `CLOCK_BOOTTIME` give the real
+    // values to any process, and a `/proc/cpuinfo` or `/proc/meminfo` disagreeing with them is
+    // a fingerprint by itself. What gets hidden is everything that names the actual machine.
     if privacy.mask_hardware_info {
-        if let Some(profile) = &spec.device_profile {
-            let proc_hw_overrides: [(&str, String); 3] = [
-                ("/proc/cpuinfo", profile.render_cpuinfo()),
-                ("/proc/meminfo", profile.render_meminfo()),
-                ("/proc/uptime", profile.render_uptime()),
-            ];
-            for (path, content) in proc_hw_overrides {
-                if Path::new(path).exists() {
-                    ro_bind_data.push((path.to_string(), content));
-                }
+        for dir in MASKED_PROC_DIRS {
+            if Path::new(dir).is_dir() {
+                pre_args.extend([
+                    "--perms".into(),
+                    "0555".into(),
+                    "--tmpfs".into(),
+                    (*dir).into(),
+                    "--remount-ro".into(),
+                    (*dir).into(),
+                ]);
+            }
+        }
+        for (path, content) in BLANKED_PROC_FILES {
+            if Path::new(path).exists() {
+                ro_bind_data.push(((*path).to_string(), (*content).to_string()));
+            }
+        }
+        if Path::new("/proc/interrupts").exists() {
+            ro_bind_data.push((
+                "/proc/interrupts".to_string(),
+                linux_host::render_interrupts_header(linux_host::online_cpu_count()),
+            ));
+        }
+
+        // Block devices: keep only the ones backing visible mounts (already named by
+        // `/proc/self/mountinfo`), dropping the rest of the partition layout.
+        let visible_paths = [
+            Path::new("/usr"),
+            spec.workspace.as_path(),
+            spec.paths.sandbox_home.as_path(),
+        ];
+        let keep = linux_host::visible_block_devices(&mountinfo, &visible_paths);
+        for (path, name_col) in [("/proc/partitions", 3), ("/proc/diskstats", 2)] {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                ro_bind_data.push((
+                    path.to_string(),
+                    linux_host::filter_block_table(&text, name_col, &keep),
+                ));
             }
         }
     }
@@ -367,6 +446,42 @@ fn linux_visible_roots(spec: &SandboxSpec) -> Vec<&'static str> {
         .copied()
         .filter(|root| !(mask_os && *root == "/opt"))
         .collect()
+}
+
+/// Read-only toolchain / host `PATH` directory binds, followed by the [`PathLinkFarm`]s repairing
+/// their dangling symlinks: each farm is its own small tmpfs, filled and then made read-only.
+fn append_toolchain_mounts(
+    toolchains: &[ResolvedToolchainMount],
+    link_farms: &[PathLinkFarm],
+    pre_args: &mut Vec<String>,
+) {
+    for tc in toolchains {
+        pre_args.extend([
+            "--ro-bind".into(),
+            tc.host_path.to_string_lossy().into_owned(),
+            tc.guest_path.to_string_lossy().into_owned(),
+        ]);
+    }
+    for farm in link_farms {
+        let dir = farm.guest_dir.to_string_lossy().into_owned();
+        pre_args.extend(["--perms".into(), "0755".into(), "--tmpfs".into(), dir.clone()]);
+        for (name, fix) in &farm.links {
+            let dest = farm.guest_dir.join(name).to_string_lossy().into_owned();
+            match fix {
+                LinkFix::Symlink(target) => pre_args.extend([
+                    "--symlink".into(),
+                    target.to_string_lossy().into_owned(),
+                    dest,
+                ]),
+                LinkFix::BindFile(host) => pre_args.extend([
+                    "--ro-bind".into(),
+                    host.to_string_lossy().into_owned(),
+                    dest,
+                ]),
+            }
+        }
+        pre_args.extend(["--remount-ro".into(), dir]);
+    }
 }
 
 /// Appends `--ro-bind` / `--bind` arguments for every resolved `[[filesystem.mounts]]` entry.
@@ -443,13 +558,19 @@ pub fn build_bwrap_plan(spec: &SandboxSpec, self_exe: &Path) -> Result<BwrapLaun
     let mut resolved_toolchains = spec.resolve_toolchain_mounts(remap_toolchains);
     // The sandbox PATH mirrors the host `$PATH`: entries under the host home / runtime dir that no
     // toolchain covers get their own read-only mount here.
-    let host_path = spec.resolve_host_path(
+    let mut host_path = spec.resolve_host_path(
         &resolved_toolchains,
         &guest.home,
         &linux_visible_roots(spec),
         remap_toolchains,
     );
     resolved_toolchains.extend(host_path.mounts.iter().cloned());
+    // Symlinks in those directories pointing back into the (hidden) host home are repaired.
+    let link_farms = spec.plan_path_link_farms(
+        &resolved_toolchains,
+        &mut host_path.entries,
+        &linux_visible_roots(spec),
+    );
 
     // 1. Namespace isolation (PID / IPC / UTS / Mount / User + Network)
     pre_args.push("--unshare-all".into());
@@ -493,13 +614,7 @@ pub fn build_bwrap_plan(spec: &SandboxSpec, self_exe: &Path) -> Result<BwrapLaun
     pre_args.extend(["--bind".into(), sandbox_home_str, guest_home_str]);
 
     // 6. Bind-mount read-only user toolchains (remapped under /var/local/toolchains when virtual_workspace is on)
-    for tc in &resolved_toolchains {
-        pre_args.extend([
-            "--ro-bind".into(),
-            tc.host_path.to_string_lossy().into_owned(),
-            tc.guest_path.to_string_lossy().into_owned(),
-        ]);
-    }
+    append_toolchain_mounts(&resolved_toolchains, &link_farms, &mut pre_args);
 
     // Extra user-configured read-only binds
     crate::sandbox::warn_on_same_path_mounts(spec, remap_toolchains);
@@ -641,13 +756,19 @@ pub fn build_bwrap_plan_for_tun(
     let mut resolved_toolchains = spec.resolve_toolchain_mounts(remap_toolchains);
     // The sandbox PATH mirrors the host `$PATH`: entries under the host home / runtime dir that no
     // toolchain covers get their own read-only mount here.
-    let host_path = spec.resolve_host_path(
+    let mut host_path = spec.resolve_host_path(
         &resolved_toolchains,
         &guest.home,
         &linux_visible_roots(spec),
         remap_toolchains,
     );
     resolved_toolchains.extend(host_path.mounts.iter().cloned());
+    // Symlinks in those directories pointing back into the (hidden) host home are repaired.
+    let link_farms = spec.plan_path_link_farms(
+        &resolved_toolchains,
+        &mut host_path.entries,
+        &linux_visible_roots(spec),
+    );
 
     // 1. Isolate mount/PID/IPC/UTS/user while sharing our private tun0 netns; drop all caps & run non-root
     pre_args.push("--unshare-all".into());
@@ -723,13 +844,7 @@ pub fn build_bwrap_plan_for_tun(
     pre_args.extend(["--bind".into(), sandbox_home_str, guest_home_str]);
 
     // 6. Read-only user toolchains & extra binds
-    for tc in &resolved_toolchains {
-        pre_args.extend([
-            "--ro-bind".into(),
-            tc.host_path.to_string_lossy().into_owned(),
-            tc.guest_path.to_string_lossy().into_owned(),
-        ]);
-    }
+    append_toolchain_mounts(&resolved_toolchains, &link_farms, &mut pre_args);
     crate::sandbox::warn_on_same_path_mounts(spec, remap_toolchains);
     for extra in &spec.config.filesystem.extra_ro_binds {
         let expanded = expand_tilde(extra, &spec.host_home);
@@ -1435,6 +1550,7 @@ mod tests {
                 gid: 1000,
                 machine_id: "0123456789abcdef0123456789abcdef".into(),
                 boot_id: "11111111-2222-4333-8444-555555555555".into(),
+                boot_id_btime: None,
                 root_fs_uuid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
                 hardware_uuid: "99999999-8888-4777-8666-555555555555".into(),
                 mac_address: "52:54:00:11:22:33".into(),
@@ -1551,11 +1667,38 @@ mod tests {
                 .any(|(d, c)| d == "/proc/sys/kernel/random/boot_id"
                     && c.trim() == "11111111-2222-4333-8444-555555555555"));
         }
-        if Path::new("/proc/cpuinfo").exists() {
-            assert!(plan.ro_bind_data.iter().any(|(d, _)| d == "/proc/cpuinfo"));
+        // CPU / RAM / uptime mirror the host (syscalls reveal them anyway) ...
+        assert!(
+            !plan.ro_bind_data.iter().any(|(d, _)| d == "/proc/cpuinfo"
+                || d == "/proc/meminfo"
+                || d == "/proc/uptime"),
+            "unexpected hardware spec overrides: {:?}",
+            plan.ro_bind_data.iter().map(|(d, _)| d).collect::<Vec<_>>()
+        );
+        // ... kernel strings match `uname` ...
+        if let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+            let release = release.trim();
+            let version = plan.ro_bind_data.iter().find(|(d, _)| d == "/proc/version").unwrap();
+            assert!(version.1.starts_with(&format!("Linux version {release} (builder@localhost) ")));
+            if Path::new("/proc/cmdline").exists() {
+                let cmdline = plan.ro_bind_data.iter().find(|(d, _)| d == "/proc/cmdline").unwrap();
+                assert!(cmdline.1.contains(&format!("vmlinuz-{release} root=UUID=aaaaaaaa-")));
+            }
         }
-        if Path::new("/proc/meminfo").exists() {
-            assert!(plan.ro_bind_data.iter().any(|(d, _)| d == "/proc/meminfo"));
+        // ... and hardware inventories are hidden.
+        if Path::new("/proc/bus").is_dir() {
+            assert!(plan.pre_args.windows(6).any(|w| w
+                == ["--perms", "0555", "--tmpfs", "/proc/bus", "--remount-ro", "/proc/bus"]));
+            let proc_pos = plan.pre_args.iter().position(|a| a == "--proc").unwrap();
+            let bus_pos = plan.pre_args.iter().position(|a| a == "/proc/bus").unwrap();
+            assert!(proc_pos < bus_pos, "/proc/bus must be masked after /proc is mounted");
+        }
+        if Path::new("/proc/modules").exists() {
+            assert!(plan.ro_bind_data.iter().any(|(d, c)| d == "/proc/modules" && c.is_empty()));
+        }
+        if Path::new("/proc/interrupts").exists() {
+            let irq = plan.ro_bind_data.iter().find(|(d, _)| d == "/proc/interrupts").unwrap();
+            assert_eq!(irq.1.lines().count(), 1, "{}", irq.1);
         }
     }
 
@@ -1574,6 +1717,7 @@ mod tests {
             w == ["--chdir", "/home/realuser/projects/my-app"]
         }));
         // No OS/hardware identity spoofing is injected ...
+        assert!(!plan.pre_args.iter().any(|a| a == "/proc/bus"));
         assert!(
             !plan.ro_bind_data.iter().any(|(dest, _)| dest.starts_with("/proc/")
                 || dest == "/etc/machine-id"
@@ -1720,7 +1864,7 @@ mod tests {
             SandboxTarget::Shell {
                 args: vec![
                     "-c".into(),
-                    "printf 'HOST=%s\\nUID=%s\\nUSER=%s\\nPWD=%s\\nHOME=%s\\nMID=%s\\nDMID=%s\\nBOOT=%s\\nENV_SC=%s\\nTZ=%s\\nLANG=%s\\nPASSWDBAK=%s\\nOPT=%s\\nPID1LEAK=%s\\nENVFILE=%s\\nCPU=%s\\nMEM=%s\\n' \
+                    "printf 'HOST=%s\\nUID=%s\\nUSER=%s\\nPWD=%s\\nHOME=%s\\nMID=%s\\nDMID=%s\\nBOOT=%s\\nENV_SC=%s\\nTZ=%s\\nLANG=%s\\nPASSWDBAK=%s\\nOPT=%s\\nPID1LEAK=%s\\nENVFILE=%s\\nCPU=%s\\nMEM=%s\\nKREL=%s\\nINPUT=%s\\nSOUND=%s\\n' \
                      \"$(uname -n)\" \"$(id -u)\" \"$(id -un)\" \"$PWD\" \"$HOME\" \
                      \"$(cat /etc/machine-id)\" \"$(cat /var/lib/dbus/machine-id)\" \
                      \"$(cat /proc/sys/kernel/random/boot_id)\" \
@@ -1731,7 +1875,10 @@ mod tests {
                      \"$(tr '\\0' ' ' < /proc/1/cmdline | grep -c '[p]ools/default' || true)\" \
                      \"$(wc -c < .env)\" \
                      \"$(grep -c '^processor' /proc/cpuinfo)\" \
-                     \"$(awk '/^MemTotal:/{print $2}' /proc/meminfo)\""
+                     \"$(awk '/^MemTotal:/{print $2}' /proc/meminfo)\" \
+                     \"$(grep -cF \"$(uname -r)\" /proc/version)\" \
+                     \"$(cat /proc/bus/input/devices 2>/dev/null | wc -c)\" \
+                     \"$(ls /proc/asound 2>/dev/null | wc -l)\""
                         .into(),
                 ],
             },
@@ -1780,8 +1927,18 @@ mod tests {
         assert!(output.contains("OPT=no\n"), "output:\n{}", output);
         assert!(output.contains("PID1LEAK=0\n"), "output:\n{}", output);
         assert!(output.contains("ENVFILE=0\n"), "output:\n{}", output);
-        assert!(output.contains(&format!("CPU={}\n", profile.cpu_cores)), "output:\n{}", output);
-        assert!(output.contains(&format!("MEM={}\n", profile.mem_total_kb)), "output:\n{}", output);
+        // CPU count and RAM mirror the host, matching sched_getaffinity / sysinfo
+        let host_cpus = crate::sandbox::linux_host::online_cpu_count();
+        assert!(output.contains(&format!("CPU={host_cpus}\n")), "output:\n{}", output);
+        let host_mem = std::fs::read_to_string("/proc/meminfo")
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("MemTotal:").map(|v| v.trim().trim_end_matches(" kB").to_string()))
+            .unwrap();
+        assert!(output.contains(&format!("MEM={host_mem}\n")), "output:\n{}", output);
+        assert!(output.contains("KREL=1\n"), "output:\n{}", output);
+        assert!(output.contains("INPUT=0\n"), "output:\n{}", output);
+        assert!(output.contains("SOUND=0\n"), "output:\n{}", output);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
