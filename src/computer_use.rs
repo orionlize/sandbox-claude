@@ -10,6 +10,17 @@ use std::io::{BufRead, Write};
 
 const MCP_DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Concise capability-routing guidance returned in MCP `initialize.instructions` and optionally
+/// appended via `--append-system-prompt` when `[ui]` / `--ui` is active.
+///
+/// Deliberately focuses on tool routing (not a mandatory review checklist) so GUI debugging,
+/// screenshot verification, browser interaction, and computer-use tasks automatically use the
+/// sandbox's `virtual-desktop` MCP instead of failing on unavailable host/built-in connectors.
+pub const VIRTUAL_DESKTOP_ROUTING_INSTRUCTIONS: &str = "\
+An isolated virtual X11 desktop (Xvfb on $DISPLAY) is active inside this sandbox and controlled via the `virtual-desktop` MCP server (`mcp__virtual-desktop__*`: `launch_browser`, `screenshot`, `mouse_action`, `keyboard_action`, `list_windows`, `focus_window`, `wait`). \
+Whenever a task involves GUI debugging, visual UI inspection, taking screenshots, browser interaction, or computer-use, use the `virtual-desktop` MCP tools directly instead of unavailable built-in desktop/chrome connectors or external xdotool/scrot scripts. \
+For web apps, prefer `launch_browser` (which sets sandbox-safe Chromium flags automatically); for native or Electron/Tauri GUI apps, launch them against the active `$DISPLAY` (adding `--no-sandbox --disable-dev-shm-usage` for Electron/Chromium) and inspect or drive them with `virtual-desktop`.";
+
 /// Entrypoint for `sandbox-claude __computer-use-mcp`.
 pub fn run_computer_use_mcp(default_draw_cursor: bool) -> Result<i32> {
     #[cfg(target_os = "linux")]
@@ -402,7 +413,8 @@ where
                     "serverInfo": {
                         "name": "virtual-desktop",
                         "version": env!("CARGO_PKG_VERSION")
-                    }
+                    },
+                    "instructions": VIRTUAL_DESKTOP_ROUTING_INSTRUCTIONS
                 }
             }))
         }
@@ -1531,6 +1543,12 @@ mod tests {
         let resp = handle_mcp_request(&init_req, |_, _| unreachable!()).unwrap();
         assert_eq!(resp["result"]["protocolVersion"], "2025-03-26");
         assert_eq!(resp["result"]["serverInfo"]["name"], "virtual-desktop");
+        assert!(
+            resp["result"]["instructions"]
+                .as_str()
+                .unwrap_or("")
+                .contains("virtual-desktop")
+        );
 
         // Notification returns None
         let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });

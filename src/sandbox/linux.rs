@@ -1340,10 +1340,14 @@ fn maybe_prepare_claude_ui_mcp_args(
             guest.ui_mcp_config.to_string(),
             build_ui_mcp_config_json(guest.gate_bin, spec.config.ui.draw_cursor),
         ));
-        let mut out = Vec::with_capacity(cargs.len() + 1);
+        let mut out = Vec::with_capacity(cargs.len() + 3);
         // Use `--mcp-config=<path>` (single token) so Claude's variadic `--mcp-config <configs...>`
         // parser never consumes a subsequent positional prompt argument as another config path.
         out.push(format!("--mcp-config={}", guest.ui_mcp_config));
+        if spec.config.ui.inject_system_prompt {
+            out.push("--append-system-prompt".to_string());
+            out.push(crate::computer_use::VIRTUAL_DESKTOP_ROUTING_INSTRUCTIONS.to_string());
+        }
         out.extend(cargs.iter().cloned());
         return out;
     }
@@ -3582,6 +3586,14 @@ open(os.path.expanduser("~/out.txt"), "w").write("\n".join(out) + "\n")
                 .iter()
                 .any(|a| a.contains("--mcp-config") && a.contains(NEUTRAL_GUEST_UI_MCP_CONFIG)),
             "expected --mcp-config passed to claude; post_args: {:?}",
+            tun_plan.post_args
+        );
+        assert!(
+            tun_plan
+                .post_args
+                .iter()
+                .any(|a| a.contains("--append-system-prompt") && a.contains("virtual-desktop")),
+            "expected --append-system-prompt routing hint; post_args: {:?}",
             tun_plan.post_args
         );
 

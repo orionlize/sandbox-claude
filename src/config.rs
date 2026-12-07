@@ -428,6 +428,9 @@ pub struct UiConfig {
     pub software_gl: bool,
     /// Automatically inject the built-in Computer Use MCP server into Claude Code via `--mcp-config` (default: true).
     pub auto_register_mcp: bool,
+    /// Append concise virtual-desktop routing guidance to Claude Code via `--append-system-prompt`
+    /// so GUI debugging, browser inspection, and computer-use tasks automatically route to `virtual-desktop` (default: true).
+    pub inject_system_prompt: bool,
     /// Draw a subtle crosshair cursor overlay onto screenshots so vision models see exact pointer coordinates (default: true).
     pub draw_cursor: bool,
 }
@@ -443,6 +446,7 @@ impl Default for UiConfig {
             dbus: true,
             software_gl: true,
             auto_register_mcp: true,
+            inject_system_prompt: true,
             draw_cursor: true,
         }
     }
@@ -1601,6 +1605,9 @@ software_gl = {ui_software_gl}
 # 启动 Claude Code 时自动通过 --mcp-config 注入内置 `virtual-desktop` MCP（不修改 ~/.claude.json）
 auto_register_mcp = {ui_auto_register_mcp}
 
+# 启动 Claude Code 时附加简短能力路由提示（--append-system-prompt），让 GUI 调试 / 截屏 / computer-use 自动使用 virtual-desktop MCP
+inject_system_prompt = {ui_inject_system_prompt}
+
 # 截屏时在当前光标位置叠加十字准星，帮助视觉模型对齐点击坐标
 draw_cursor = {ui_draw_cursor}
 
@@ -1745,6 +1752,7 @@ passthrough = {env_passthrough}
         ui_dbus = cfg.ui.dbus,
         ui_software_gl = cfg.ui.software_gl,
         ui_auto_register_mcp = cfg.ui.auto_register_mcp,
+        ui_inject_system_prompt = cfg.ui.inject_system_prompt,
         ui_draw_cursor = cfg.ui.draw_cursor,
         pf_enabled = cfg.network.port_forward.enabled,
         pf_ports = toml_str_array(&cfg.network.port_forward.ports),
