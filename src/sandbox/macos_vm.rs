@@ -371,15 +371,28 @@ fn build_lima_provision_script(
         home = shell_quote(&hw.guest_home)
     ));
 
-    // 5. Protect `.git/hooks` read-only inside guest workspace
+    // 5. Protect Git metadata inside the guest workspace: `.git` becomes its own mount point (so
+    // it cannot be renamed away and recreated), with `config` / `hooks` read-only on top; a gitlink
+    // file is bound read-only. Redirect files (`commondir`, `config.worktree`) are audited on the
+    // host after the session.
     if spec.config.filesystem.protect_git_hooks {
-        let hooks = format!("{}/.git/hooks", hw.guest_workspace);
+        let git = format!("{}/.git", hw.guest_workspace);
+        let config = format!("{git}/config");
+        let hooks = format!("{git}/hooks");
         s.push_str(&format!(
-            "if [ -d {hooks} ]; then\n\
-               mount --bind {hooks} {hooks} 2>/dev/null || true\n\
-               mount -o remount,ro,bind {hooks} 2>/dev/null || true\n\
+            "if [ -d {git} ] && [ ! -L {git} ]; then\n\
+               mount --bind {git} {git}\n\
+               for p in {config} {hooks}; do\n\
+                 if [ -e \"$p\" ] && [ ! -L \"$p\" ]; then\n\
+                   mount --bind \"$p\" \"$p\" && mount -o remount,ro,bind \"$p\"\n\
+                 fi\n\
+               done\n\
+             elif [ -f {git} ] && [ ! -L {git} ]; then\n\
+               mount --bind {git} {git} && mount -o remount,ro,bind {git}\n\
              fi\n\n",
-            hooks = shell_quote(&hooks)
+            git = shell_quote(&git),
+            config = shell_quote(&config),
+            hooks = shell_quote(&hooks),
         ));
     }
 
@@ -1070,9 +1083,7 @@ pub fn build_lima_guest_exec_command(
         "DISABLE_AUTOUPDATER='1'".to_string(),
         format!("PATH={}", shell_quote(&guest_path)),
     ];
-    if !spec.allow_host_loopback_login {
-        exports.push("BROWSER='none'".to_string());
-    }
+    exports.push("BROWSER='none'".to_string());
 
     // The guest owns its shell: resolve the virtual user's login shell from the guest passwd
     // database (never a hardcoded bash) before `env -i` wipes the environment.
@@ -1142,7 +1153,7 @@ fn expand_tilde(path: &str, host_home: &Path) -> PathBuf {
     }
 }
 
-fn sanitize_vm_instance_slug(scope: &str) -> String {
+pub(crate) fn sanitize_vm_instance_slug(scope: &str) -> String {
     let cleaned: String = scope
         .chars()
         .map(|c| {
@@ -1206,6 +1217,7 @@ mod tests {
             gid: 1000,
             machine_id: "0123456789abcdef0123456789abcdef".into(),
             boot_id: "11111111-2222-4333-8444-555555555555".into(),
+            boot_id_btime: None,
             root_fs_uuid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
             hardware_uuid: "99999999-8888-4777-8666-555555555555".into(),
             mac_address: "52:54:00:11:22:33".into(),
@@ -1240,9 +1252,9 @@ mod tests {
             proxy_token: Some("tok123".into()),
             shared_tun_holder_pid: None,
             shared_resolv_conf: None,
-            allow_host_loopback_login: false,
             toolchains: vec![],
             device_profile: Some(profile.clone()),
+            workspace_guard: None,
         };
 
         (spec, profile)

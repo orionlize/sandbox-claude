@@ -14,12 +14,26 @@ pub struct ResolvedClaude {
 }
 
 pub fn resolve_claude_binary(explicit: Option<&str>) -> Result<ResolvedClaude> {
-    let original_path = if let Some(p) = explicit {
-        PathBuf::from(p)
+    let explicit_trimmed = explicit.map(str::trim).filter(|s| !s.is_empty());
+    let original_path = if let Some(p) = explicit_trimmed {
+        if let Some(rest) = p.strip_prefix("~/") {
+            dirs::home_dir()
+                .map(|h| h.join(rest))
+                .unwrap_or_else(|| PathBuf::from(p))
+        } else {
+            PathBuf::from(p)
+        }
+    } else if let Some(found) = which_in_path("claude") {
+        found
+    } else if let Some(fallback) = dirs::home_dir()
+        .map(|h| h.join(".local/bin/claude"))
+        .filter(|p| is_executable_file(p))
+    {
+        fallback
     } else {
-        which_in_path("claude").context(
-            "could not find `claude` in PATH; install Claude Code or set `claude.binary` in config.toml",
-        )?
+        anyhow::bail!(
+            "could not find `claude` in PATH (or ~/.local/bin/claude); install Claude Code or set `claude.binary` in config.toml"
+        );
     };
 
     let real_path = fs::canonicalize(&original_path).with_context(|| {
@@ -30,7 +44,7 @@ pub fn resolve_claude_binary(explicit: Option<&str>) -> Result<ResolvedClaude> {
     })?;
 
     let mut extra_ro_dirs = Vec::new();
-    // If installed under node_modules (npm/pnpm global), expose the package tree read-only
+    // If installed under node_modules (npm/pnpm/bun global), expose the package tree read-only.
     if let Some(parent) = real_path.parent() {
         let s = parent.to_string_lossy();
         if s.contains("node_modules") {
@@ -42,6 +56,9 @@ pub fn resolve_claude_binary(explicit: Option<&str>) -> Result<ResolvedClaude> {
                 }
                 cur = d.parent();
             }
+        } else if s.contains("pnpm") || s.contains(".bun") {
+            // pnpm/bun global wrappers reference sibling `global/` or package directories relative to `$0`.
+            extra_ro_dirs.push(parent.to_path_buf());
         }
     }
 
@@ -52,11 +69,21 @@ pub fn resolve_claude_binary(explicit: Option<&str>) -> Result<ResolvedClaude> {
     })
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
 pub fn which_in_path(bin: &str) -> Option<PathBuf> {
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
         let candidate = dir.join(bin);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
     }
@@ -91,8 +118,10 @@ pub fn discover_user_toolchains(host_home: &Path) -> Vec<ToolchainMount> {
         }
     }
 
-    // Also inspect active PATH entries under host_home that look like version-manager shims
-    // (e.g., fnm multishells in /run/user or ~/.local/share/mise)
+    // Also inspect active PATH entries under host_home or `/run/user` that look like
+    // version-manager shims (e.g., fnm multishells in /run/user or ~/.local/share/mise).
+    // Never pull in system paths like `/opt/conda/bin` when `/opt` may be intentionally hidden.
+    let canon_home = fs::canonicalize(host_home).unwrap_or_else(|_| host_home.to_path_buf());
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {
             let s = dir.to_string_lossy();
@@ -105,7 +134,11 @@ pub fn discover_user_toolchains(host_home: &Path) -> Vec<ToolchainMount> {
                 || s.contains("rbenv");
             if looks_safe_runtime && dir.exists() {
                 if let Ok(real) = fs::canonicalize(&dir) {
-                    if !mounts.iter().any(|m| m.host_path == real) {
+                    let under_user_scope = real.starts_with(&canon_home)
+                        || dir.starts_with(host_home)
+                        || real.starts_with("/run/user")
+                        || dir.starts_with("/run/user");
+                    if under_user_scope && !mounts.iter().any(|m| m.host_path == real) {
                         mounts.push(ToolchainMount {
                             host_path: real,
                             add_to_path: true,

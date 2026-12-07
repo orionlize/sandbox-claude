@@ -254,9 +254,246 @@ pub fn remove_account(data_root: &Path, name: &str) -> Result<PathBuf> {
     if !dir.is_dir() {
         anyhow::bail!("account `{}` does not exist", clean);
     }
-    fs::remove_dir_all(&dir)
+    crate::paths::remove_dir_all_force(&dir)
         .with_context(|| format!("failed to remove account directory {}", dir.display()))?;
     Ok(dir)
+}
+
+/// Prefixes of the transient directories [`reset_pool_sandbox`] creates under `pools/`.
+pub const RESET_FRESH_PREFIX: &str = ".reset-fresh-";
+pub const RESET_TRASH_PREFIX: &str = ".reset-trash-";
+
+/// Files under a sandbox home that belong to the Claude account rather than to the sandbox
+/// environment: the login, Claude Code settings and prompt history. Kept when a sandbox is deleted.
+const ACCOUNT_FILES: &[&str] = &[
+    ".claude/.credentials.json",
+    ".claude/settings.json",
+    ".claude/history.jsonl",
+];
+/// Directories under a sandbox home that belong to the account: Claude Code session history
+/// (`claude --resume`).
+const ACCOUNT_DIRS: &[&str] = &[".claude/projects"];
+
+/// Top-level keys of Claude Code's `.claude.json` that belong to the account (who is logged in,
+/// onboarding done) rather than to the sandbox environment, kept when the sandbox is reset.
+const ACCOUNT_CLAUDE_JSON_KEYS: &[&str] = &[
+    "oauthAccount",
+    "hasCompletedOnboarding",
+    "lastOnboardingVersion",
+];
+
+/// Result of [`reset_pool_sandbox`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolResetOutcome {
+    /// The pool still holds a Claude login after the reset.
+    pub kept_login: bool,
+    /// Old sandbox contents that could not be deleted (moved aside under `pools/`, retried by the
+    /// next `sc login` / `sc sandbox` command), with the reason.
+    pub leftover: Option<(PathBuf, String)>,
+}
+
+/// Deletes the sandbox environment of an account pool while keeping the account itself.
+///
+/// Everything in `<pool_dir>` goes (home files, caches, shell config, the virtual device
+/// identity, workspace metadata) except the account state: the Claude login, settings and
+/// session history ([`ACCOUNT_FILES`], [`ACCOUNT_DIRS`]) and the account keys of `.claude.json`
+/// ([`ACCOUNT_CLAUDE_JSON_KEYS`]). The next launch on this pool builds a fresh sandbox already
+/// logged in to the same account.
+///
+/// Crash-safe: the kept state is written to a fresh directory first, which then replaces the pool
+/// by rename, so an interrupted reset never loses the login.
+pub fn reset_pool_sandbox(pool_dir: &Path) -> Result<PoolResetOutcome> {
+    let meta = fs::symlink_metadata(pool_dir)
+        .with_context(|| format!("{} does not exist", pool_dir.display()))?;
+    anyhow::ensure!(
+        meta.file_type().is_dir(),
+        "refusing to reset `{}`: it is not a real directory",
+        pool_dir.display()
+    );
+    let parent = pool_dir
+        .parent()
+        .context("account pool directory has no parent")?;
+    let pid = std::process::id();
+    let fresh = parent.join(format!("{RESET_FRESH_PREFIX}{pid}"));
+    let trash = parent.join(format!("{RESET_TRASH_PREFIX}{pid}"));
+    for stale in [&fresh, &trash] {
+        if fs::symlink_metadata(stale).is_ok() {
+            crate::paths::remove_dir_all_force(stale)
+                .with_context(|| format!("failed to clear {}", stale.display()))?;
+        }
+    }
+
+    // 1. Copy the account state into the fresh pool.
+    let old_home = pool_dir.join("home");
+    let new_home = fresh.join("home");
+    if let Err(err) = copy_account_state(&old_home, &new_home) {
+        let _ = crate::paths::remove_dir_all_force(&fresh);
+        return Err(err.context("failed to preserve the account; nothing was deleted"));
+    }
+    let _ = fs::set_permissions(&fresh, fs::Permissions::from_mode(0o700));
+
+    // 2. Swap the fresh pool in.
+    fs::rename(pool_dir, &trash).with_context(|| {
+        let _ = crate::paths::remove_dir_all_force(&fresh);
+        format!("failed to move {} aside; nothing was deleted", pool_dir.display())
+    })?;
+    if let Err(err) = fs::rename(&fresh, pool_dir) {
+        // Put the original pool back so the account stays usable.
+        let _ = fs::rename(&trash, pool_dir);
+        let _ = crate::paths::remove_dir_all_force(&fresh);
+        return Err(anyhow::Error::new(err).context(format!(
+            "failed to install the reset pool at {}; the original was restored",
+            pool_dir.display()
+        )));
+    }
+
+    // 3. Drop the old sandbox contents.
+    let leftover = crate::paths::remove_dir_all_force(&trash)
+        .err()
+        .map(|err| (trash, err.to_string()));
+    let pool_name = pool_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("account");
+    Ok(PoolResetOutcome {
+        kept_login: inspect_pool_dir(pool_dir, pool_name, false).logged_in,
+        leftover,
+    })
+}
+
+/// Copies the account state of `src_home` ([`ACCOUNT_FILES`], [`ACCOUNT_DIRS`], the account keys
+/// of `.claude.json`) into a new sandbox home `dst_home`.
+fn copy_account_state(src_home: &Path, dst_home: &Path) -> Result<()> {
+    let dst_claude_dir = dst_home.join(".claude");
+    fs::create_dir_all(&dst_claude_dir)
+        .with_context(|| format!("failed to create {}", dst_claude_dir.display()))?;
+    let _ = fs::set_permissions(&dst_claude_dir, fs::Permissions::from_mode(0o700));
+    for rel in ACCOUNT_FILES {
+        let src = src_home.join(rel);
+        if fs::symlink_metadata(&src).is_ok_and(|m| m.is_file()) {
+            let bytes =
+                fs::read(&src).with_context(|| format!("failed to read {}", src.display()))?;
+            write_private_file(&dst_home.join(rel), &bytes)?;
+        }
+    }
+    for rel in ACCOUNT_DIRS {
+        copy_tree(&src_home.join(rel), &dst_home.join(rel), true)?;
+    }
+    for rel in [".claude/.claude.json", ".claude.json"] {
+        if let Some(kept) = account_keys_of_claude_json(&src_home.join(rel)) {
+            let rendered = serde_json::to_string_pretty(&kept)?;
+            write_private_file(&dst_home.join(rel), rendered.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// Recursively copies regular files and directories from `src` into `dst` (symlinks and special
+/// files are skipped, so nothing outside `src` is read). Existing files are replaced only when
+/// `overwrite` is set. Returns the number of files copied; a missing `src` copies nothing.
+fn copy_tree(src: &Path, dst: &Path, overwrite: bool) -> Result<usize> {
+    let Ok(meta) = fs::symlink_metadata(src) else {
+        return Ok(0);
+    };
+    if !meta.is_dir() {
+        return Ok(0);
+    }
+    fs::create_dir_all(dst).with_context(|| format!("failed to create {}", dst.display()))?;
+    let _ = fs::set_permissions(dst, fs::Permissions::from_mode(meta.permissions().mode() | 0o700));
+    let mut copied = 0;
+    for entry in fs::read_dir(src).with_context(|| format!("failed to read {}", src.display()))? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copied += copy_tree(&entry.path(), &to, overwrite)?;
+        } else if file_type.is_file() && (overwrite || fs::symlink_metadata(&to).is_err()) {
+            fs::copy(entry.path(), &to).with_context(|| {
+                format!("failed to copy {} to {}", entry.path().display(), to.display())
+            })?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// What happened to the Claude login of an isolated sandbox about to be deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IsolatedLoginOutcome {
+    /// The sandbox was not logged in: nothing to keep.
+    NotLoggedIn,
+    /// Saved as a new account pool (login, settings and session history).
+    SavedAsNewAccount { account: String, identity: String },
+    /// An account for the same identity already exists: its own login is left alone (it may be
+    /// newer) and only the sandbox's session history is merged into it.
+    MergedIntoExistingAccount {
+        account: String,
+        identity: String,
+        merged_files: usize,
+    },
+}
+
+/// Keeps the Claude account of an isolated sandbox (`<data_root>/sandboxes/<id>`) before the
+/// sandbox is deleted, so deleting a sandbox never deletes an account.
+pub fn save_isolated_login(
+    data_root: &Path,
+    scope_dir: &Path,
+    default_account: &str,
+) -> Result<IsolatedLoginOutcome> {
+    let info = inspect_pool_dir(scope_dir, "isolated", false);
+    if !info.logged_in {
+        return Ok(IsolatedLoginOutcome::NotLoggedIn);
+    }
+    let src_home = scope_dir.join("home");
+    let existing = list_accounts(data_root, default_account)?;
+    if let Some(matched) = existing.iter().find(|acc| acc.matches_identity(&info)) {
+        let dst_home = matched.dir.join("home");
+        let mut merged_files = 0;
+        for rel in ACCOUNT_DIRS {
+            merged_files += copy_tree(&src_home.join(rel), &dst_home.join(rel), false)?;
+        }
+        return Ok(IsolatedLoginOutcome::MergedIntoExistingAccount {
+            account: matched.name.clone(),
+            identity: info.display_identity(),
+            merged_files,
+        });
+    }
+
+    let pools = pools_root(data_root);
+    fs::create_dir_all(&pools)
+        .with_context(|| format!("failed to create {}", pools.display()))?;
+    let fresh = pools.join(format!("{RESET_FRESH_PREFIX}{}", std::process::id()));
+    if fs::symlink_metadata(&fresh).is_ok() {
+        crate::paths::remove_dir_all_force(&fresh)?;
+    }
+    if let Err(err) = copy_account_state(&src_home, &fresh.join("home")) {
+        let _ = crate::paths::remove_dir_all_force(&fresh);
+        return Err(err.context("failed to save the sandbox's Claude account"));
+    }
+    let _ = fs::set_permissions(&fresh, fs::Permissions::from_mode(0o700));
+    let account = derive_account_name(&existing, &info);
+    let target = pools.join(&account);
+    if let Err(err) = fs::rename(&fresh, &target) {
+        let _ = crate::paths::remove_dir_all_force(&fresh);
+        return Err(anyhow::Error::new(err)
+            .context(format!("failed to create account directory {}", target.display())));
+    }
+    Ok(IsolatedLoginOutcome::SavedAsNewAccount {
+        account,
+        identity: info.display_identity(),
+    })
+}
+
+/// The account keys of a `.claude.json`, or `None` when it has none.
+fn account_keys_of_claude_json(path: &Path) -> Option<serde_json::Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let obj = val.as_object()?;
+    let kept: serde_json::Map<String, serde_json::Value> = ACCOUNT_CLAUDE_JSON_KEYS
+        .iter()
+        .filter_map(|k| obj.get(*k).map(|v| ((*k).to_string(), v.clone())))
+        .collect();
+    (!kept.is_empty()).then_some(serde_json::Value::Object(kept))
 }
 
 pub fn rename_account(data_root: &Path, old_name: &str, new_name: &str) -> Result<(String, String)> {
@@ -1003,5 +1240,170 @@ mod tests {
         assert!(!is_non_interactive_claude_args(&[
             "--dangerously-skip-permissions".into()
         ]));
+    }
+
+    #[test]
+    fn reset_pool_sandbox_keeps_the_login_and_drops_the_sandbox() {
+        let root = temp_root("reset");
+        let pool = root.join("pools/work");
+        seed_logged_in_pool(&pool, "uuid-1", "a@example.com", "Org", "tok-1");
+        let home = pool.join("home");
+        // Sandbox environment: home files, caches, project history, device identity, metadata,
+        // plus a directory the owner cannot write (overlayfs work dir).
+        fs::create_dir_all(home.join(".cache/go/pkg")).unwrap();
+        fs::create_dir_all(home.join(".claude/projects/demo")).unwrap();
+        fs::write(home.join(".bash_history"), "ls").unwrap();
+        fs::write(home.join(".claude/projects/demo/log.jsonl"), "{}").unwrap();
+        fs::write(home.join(".claude/settings.json"), r#"{"model":"opus"}"#).unwrap();
+        fs::write(home.join(".claude/history.jsonl"), "{}\n").unwrap();
+        fs::create_dir_all(home.join(".claude/shell-snapshots")).unwrap();
+        fs::write(pool.join("device-profile.json"), "{}").unwrap();
+        fs::write(pool.join("sandbox.json"), "{}").unwrap();
+        fs::write(
+            home.join(".claude.json"),
+            serde_json::json!({
+                "hasCompletedOnboarding": true,
+                "projects": { "/workspace/demo": {} },
+                "oauthAccount": { "accountUuid": "uuid-1" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let locked = pool.join("config-overlay/fish/work/work");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let outcome = reset_pool_sandbox(&pool).unwrap();
+        assert!(outcome.kept_login);
+        assert_eq!(outcome.leftover, None);
+
+        // Login and account keys survive ...
+        let cred = fs::read_to_string(home.join(".claude/.credentials.json")).unwrap();
+        assert!(cred.contains("tok-1"));
+        let info = inspect_pool_dir(&pool, "work", false);
+        assert!(info.logged_in);
+        assert_eq!(info.email.as_deref(), Some("a@example.com"));
+        let home_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude.json")).unwrap()).unwrap();
+        assert_eq!(home_json["hasCompletedOnboarding"], true);
+        assert!(home_json.get("projects").is_none());
+        let claude_json: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".claude/.claude.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(claude_json.get("userID").is_none());
+        // Settings and session / prompt history belong to the account as well.
+        assert_eq!(
+            fs::read_to_string(home.join(".claude/projects/demo/log.jsonl")).unwrap(),
+            "{}"
+        );
+        assert!(fs::read_to_string(home.join(".claude/settings.json")).unwrap().contains("opus"));
+        assert!(home.join(".claude/history.jsonl").is_file());
+        // ... everything else is gone, and no transient directory is left behind.
+        for gone in [
+            home.join(".cache"),
+            home.join(".bash_history"),
+            home.join(".claude/shell-snapshots"),
+            pool.join("device-profile.json"),
+            pool.join("sandbox.json"),
+            pool.join("config-overlay"),
+        ] {
+            assert!(!gone.exists(), "{} survived", gone.display());
+        }
+        let leftovers: Vec<_> = fs::read_dir(root.join("pools"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(leftovers, vec![std::ffi::OsString::from("work")]);
+        // The account is still listed.
+        let accounts = list_accounts(&root, "work").unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert!(accounts[0].logged_in);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn isolated_login_is_saved_as_a_new_account_before_deletion() {
+        let root = temp_root("isolated-save");
+        seed_logged_in_pool(&root.join("pools/default"), "uuid-1", "a@example.com", "Org", "tok-1");
+        let sandbox = root.join("sandboxes/app-1234abcd");
+        seed_logged_in_pool(&sandbox, "uuid-2", "bob@corp.com", "Corp", "tok-2");
+        let home = sandbox.join("home");
+        fs::create_dir_all(home.join(".claude/projects/app")).unwrap();
+        fs::write(home.join(".claude/projects/app/s1.jsonl"), "{}").unwrap();
+        fs::write(home.join(".bash_history"), "ls").unwrap();
+
+        let outcome = save_isolated_login(&root, &sandbox, "default").unwrap();
+        let IsolatedLoginOutcome::SavedAsNewAccount { account, identity } = outcome else {
+            panic!("unexpected {outcome:?}");
+        };
+        assert_eq!(identity, "bob@corp.com, Corp");
+        let saved = root.join("pools").join(&account);
+        let info = inspect_pool_dir(&saved, &account, false);
+        assert!(info.logged_in);
+        assert_eq!(info.account_uuid.as_deref(), Some("uuid-2"));
+        assert!(fs::read_to_string(saved.join("home/.claude/.credentials.json"))
+            .unwrap()
+            .contains("tok-2"));
+        assert!(saved.join("home/.claude/projects/app/s1.jsonl").is_file());
+        assert!(!saved.join("home/.bash_history").exists());
+        // The default account is untouched and no transient directory is left.
+        assert!(fs::read_to_string(root.join("pools/default/home/.claude/.credentials.json"))
+            .unwrap()
+            .contains("tok-1"));
+        let mut names: Vec<_> = fs::read_dir(root.join("pools"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec![account, "default".to_string()]);
+
+        // Not logged in: nothing is created.
+        let empty = root.join("sandboxes/empty-00000000");
+        fs::create_dir_all(empty.join("home")).unwrap();
+        assert_eq!(
+            save_isolated_login(&root, &empty, "default").unwrap(),
+            IsolatedLoginOutcome::NotLoggedIn
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn isolated_login_of_a_known_account_only_merges_history() {
+        let root = temp_root("isolated-merge");
+        let pool = root.join("pools/default");
+        seed_logged_in_pool(&pool, "uuid-1", "a@example.com", "Org", "tok-pool");
+        fs::create_dir_all(pool.join("home/.claude/projects/app")).unwrap();
+        fs::write(pool.join("home/.claude/projects/app/s1.jsonl"), "pool").unwrap();
+        let sandbox = root.join("sandboxes/app-1234abcd");
+        seed_logged_in_pool(&sandbox, "uuid-1", "a@example.com", "Org", "tok-old");
+        fs::create_dir_all(sandbox.join("home/.claude/projects/app")).unwrap();
+        fs::write(sandbox.join("home/.claude/projects/app/s1.jsonl"), "sandbox").unwrap();
+        fs::write(sandbox.join("home/.claude/projects/app/s2.jsonl"), "sandbox").unwrap();
+
+        let outcome = save_isolated_login(&root, &sandbox, "default").unwrap();
+        assert_eq!(
+            outcome,
+            IsolatedLoginOutcome::MergedIntoExistingAccount {
+                account: "default".into(),
+                identity: "a@example.com, Org".into(),
+                merged_files: 1,
+            }
+        );
+        // The account's own login and existing history win; new sessions are added.
+        assert!(fs::read_to_string(pool.join("home/.claude/.credentials.json"))
+            .unwrap()
+            .contains("tok-pool"));
+        assert_eq!(
+            fs::read_to_string(pool.join("home/.claude/projects/app/s1.jsonl")).unwrap(),
+            "pool"
+        );
+        assert!(pool.join("home/.claude/projects/app/s2.jsonl").is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

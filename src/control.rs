@@ -7,9 +7,16 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
+
+const CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const CONTROL_FAST_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Long enough for `Resume` (two up-to-30s TLS probes + sidecar hot-restart) or `Reload`.
+const CONTROL_SLOW_RPC_TIMEOUT: Duration = Duration::from_secs(75);
+const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -19,6 +26,9 @@ pub enum ControlRequest {
     Cut { reason: String },
     Resume { force: bool },
     Reload,
+    /// Records that a host client completed a full end-to-end preflight probe against the active
+    /// egress matching `config_fingerprint`, refreshing the daemon's cached verification timestamp.
+    RecordVerified { config_fingerprint: String },
     Shutdown,
 }
 
@@ -147,8 +157,12 @@ async fn handle_control_conn(
 ) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
-    let n = reader.read_line(&mut line).await?;
-    if n == 0 {
+    let n = match tokio::time::timeout(CONTROL_READ_TIMEOUT, reader.read_line(&mut line)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Ok(()),
+    };
+    if n == 0 || line.len() > MAX_CONTROL_LINE_BYTES {
         return Ok(());
     }
     let mut stream = reader.into_inner();
@@ -190,7 +204,7 @@ async fn handle_control_conn(
             }
         }
         ControlRequest::Cut { reason } => {
-            let killed = ks.trip(&reason);
+            let killed = ks.trip_manual(&reason);
             ControlResponse {
                 ok: true,
                 message: format!(
@@ -282,6 +296,11 @@ async fn handle_control_conn(
                 (false, false) => "manual verified resume",
             };
             ks.resume(note);
+            if !force && (ks_cfg.pin_egress_ip || !ks_cfg.probe_target.trim().is_empty()) {
+                ks.record_e2e_verified();
+            } else {
+                ks.clear_e2e_verified();
+            }
             ControlResponse {
                 ok: true,
                 message: if sidecar_restarted {
@@ -320,6 +339,26 @@ async fn handle_control_conn(
                     status: Some(build_status(&meta, &ks, &dialer, None).await),
                     endpoint: None,
                 }
+            }
+        }
+        ControlRequest::RecordVerified { config_fingerprint } => {
+            let fp_matches = match egress_mgr.as_deref() {
+                Some(mgr) => mgr.current_fingerprint().await == config_fingerprint,
+                None => true,
+            };
+            let accepted = fp_matches && !ks.is_tripped();
+            if accepted {
+                ks.record_e2e_verified();
+            }
+            ControlResponse {
+                ok: accepted,
+                message: if accepted {
+                    "recorded".into()
+                } else {
+                    "ignored".into()
+                },
+                status: None,
+                endpoint: None,
             }
         }
         ControlRequest::Shutdown => {
@@ -419,16 +458,30 @@ pub async fn send_control_request(
     sock_path: &Path,
     req: &ControlRequest,
 ) -> Result<ControlResponse> {
-    let mut stream = UnixStream::connect(sock_path).await?;
-    let mut bytes = serde_json::to_vec(req)?;
-    bytes.push(b'\n');
-    stream.write_all(&bytes).await?;
+    let io = async {
+        let mut stream = UnixStream::connect(sock_path).await?;
+        let mut bytes = serde_json::to_vec(req)?;
+        bytes.push(b'\n');
+        stream.write_all(&bytes).await?;
 
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line).await?;
-    let resp: ControlResponse = serde_json::from_str(line.trim())?;
-    Ok(resp)
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        let resp: ControlResponse = serde_json::from_str(line.trim())?;
+        Ok::<ControlResponse, anyhow::Error>(resp)
+    };
+    let timeout = match req {
+        ControlRequest::Status
+        | ControlRequest::Endpoint
+        | ControlRequest::RecordVerified { .. } => CONTROL_FAST_RPC_TIMEOUT,
+        ControlRequest::Cut { .. }
+        | ControlRequest::Resume { .. }
+        | ControlRequest::Reload
+        | ControlRequest::Shutdown => CONTROL_SLOW_RPC_TIMEOUT,
+    };
+    tokio::time::timeout(timeout, io)
+        .await
+        .with_context(|| format!("control RPC to {} timed out", sock_path.display()))?
 }
 
 /// Discovers all active control sockets in `run_dir` (including the shared daemon socket),
@@ -487,6 +540,64 @@ pub fn list_active_session_sockets(run_dir: &Path, filter_pid: Option<u32>) -> V
     out
 }
 
+/// Returns true when `pid` is alive and (on Linux) still refers to a `sandbox-claude` process
+/// rather than an unrelated process that reused the PID after a crash or reboot.
 pub fn pid_is_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    if pid == 0 {
+        return false;
+    }
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if pid == std::process::id() {
+            return true;
+        }
+        // Reject zombie processes (state 'Z' in `/proc/<pid>/stat`)
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(after_comm) = stat.rsplit_once(')') {
+                if after_comm.1.trim_start().starts_with('Z') {
+                    return false;
+                }
+            }
+        }
+        let matches_self_name = |name: &str| {
+            name == "sc"
+                || name.contains("sandbox-claude")
+                || name.contains("sandbox_claude")
+        };
+        if let Ok(exe) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+            if let Ok(cur) = std::env::current_exe() {
+                if exe == cur {
+                    return true;
+                }
+            }
+            if let Some(fname) = exe.file_name().and_then(|s| s.to_str()) {
+                // `read_link` may append " (deleted)" if the binary was replaced in place
+                let clean = fname.strip_suffix(" (deleted)").unwrap_or(fname);
+                if matches_self_name(clean) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) {
+            let argv0 = cmdline
+                .split(|&b| b == 0)
+                .next()
+                .map(|s| String::from_utf8_lossy(s))
+                .unwrap_or_default();
+            let base = Path::new(argv0.as_ref())
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            return matches_self_name(base);
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }

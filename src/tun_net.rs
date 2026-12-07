@@ -339,12 +339,22 @@ mod linux_impl {
                 };
                 match guard.try_io(|inner| inner.get_ref().read(&mut buf)) {
                     Ok(Ok(n)) if n > 0 => {
-                        if stack_sink.send(buf[..n].to_vec()).await.is_err() {
+                        if let Err(e) = stack_sink.send(buf[..n].to_vec()).await {
+                            // Skip a single malformed IP packet rather than killing the entire
+                            // TUN receive loop; break only on fatal channel/sink closure.
+                            if e.kind() == std::io::ErrorKind::InvalidInput {
+                                continue;
+                            }
                             break;
                         }
                     }
                     Ok(Ok(_)) => break,
-                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Ok(Err(e))
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            || e.kind() == std::io::ErrorKind::Interrupted =>
+                    {
+                        continue;
+                    }
                     Ok(Err(_)) => break,
                     Err(_would_block) => continue,
                 }
@@ -364,7 +374,12 @@ mod linux_impl {
                     };
                     match guard.try_io(|inner| inner.get_ref().write(&pkt)) {
                         Ok(Ok(_)) => break,
-                        Ok(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Ok(Err(e))
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                || e.kind() == std::io::ErrorKind::Interrupted =>
+                        {
+                            continue;
+                        }
                         Ok(Err(_)) => break,
                         Err(_would_block) => continue,
                     }
@@ -389,14 +404,22 @@ mod linux_impl {
         });
 
         // Pump 4: Intercepted TCP streams -> host Gate Unix socket (SOCKS5 ATYP=DOMAINNAME / IP)
+        // Bound concurrent streams to prevent memory amplification (~1.3 MiB/socket in smoltcp).
+        const MAX_CONCURRENT_TUN_TCP: usize = 512;
+        let tcp_sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TUN_TCP));
         let tcp_task = tcp_listener.map(|mut listener| {
             let fake_dns = Arc::clone(&fake_dns);
             let sock_path = gate_sock.to_path_buf();
             tokio::spawn(async move {
                 while let Some((tcp_stream, _local_addr, remote_addr)) = listener.next().await {
+                    let Ok(permit) = Arc::clone(&tcp_sem).try_acquire_owned() else {
+                        drop(tcp_stream);
+                        continue;
+                    };
                     let fake_dns = Arc::clone(&fake_dns);
                     let sock_path = sock_path.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let _ =
                             forward_tun_tcp_to_gate(tcp_stream, remote_addr, &sock_path, &fake_dns)
                                 .await;
@@ -421,8 +444,16 @@ mod linux_impl {
         gate_sock: &Path,
         fake_ip_cidr: &str,
         ready_file: &Path,
+        forward_listener: Option<(std::path::PathBuf, std::os::unix::net::UnixListener)>,
     ) -> Result<i32> {
-        let tasks = spawn_tun_bridge_tasks(setup, gate_sock, fake_ip_cidr)?;
+        let mut tasks = spawn_tun_bridge_tasks(setup, gate_sock, fake_ip_cidr)?;
+        let (forward_sock_path, forward_task) = match forward_listener {
+            Some((path, listener)) => (
+                Some(path),
+                Some(crate::port_forward::spawn_netns_forward_server_from_std(listener)?),
+            ),
+            None => (None, None),
+        };
         fs::write(ready_file, format!("{}\n", std::process::id()))
             .with_context(|| format!("failed to write tun ready file {}", ready_file.display()))?;
 
@@ -430,14 +461,29 @@ mod linux_impl {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut sigint =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+        let mut exit_code = 0;
         tokio::select! {
             _ = sigterm.recv() => {}
             _ = sigint.recv() => {}
+            _ = &mut tasks.rx_task => {
+                eprintln!("[sandbox-claude-tun] TUN rx pump exited unexpectedly");
+                exit_code = 1;
+            }
+            _ = &mut tasks.tx_task => {
+                eprintln!("[sandbox-claude-tun] TUN tx pump exited unexpectedly");
+                exit_code = 1;
+            }
         }
 
         tasks.abort_all();
+        if let Some(t) = forward_task {
+            t.abort();
+        }
+        if let Some(p) = forward_sock_path {
+            let _ = fs::remove_file(p);
+        }
         let _ = fs::remove_file(ready_file);
-        Ok(0)
+        Ok(exit_code)
     }
 
     /// Runs the async `netstack-smoltcp` + Fake-DNS engine inside the private netns
@@ -447,6 +493,7 @@ mod linux_impl {
         gate_sock: &Path,
         fake_ip_cidr: &str,
         bwrap_args_file: &Path,
+        forward_listener: Option<(std::path::PathBuf, std::os::unix::net::UnixListener)>,
     ) -> Result<i32> {
         let args_raw = fs::read_to_string(bwrap_args_file).with_context(|| {
             format!(
@@ -459,16 +506,29 @@ mod linux_impl {
             serde_json::from_str(&args_raw).context("failed to parse bwrap launch plan JSON")?;
 
         let tasks = spawn_tun_bridge_tasks(setup, gate_sock, fake_ip_cidr)?;
+        let (forward_sock_path, forward_task) = match forward_listener {
+            Some((path, listener)) => (
+                Some(path),
+                Some(crate::port_forward::spawn_netns_forward_server_from_std(listener)?),
+            ),
+            None => (None, None),
+        };
 
         // Launch `bwrap --unshare-all --share-net --uid <uid> --gid <gid> --cap-drop ALL ...`
         // with in-memory `--ro-bind-data` device identity overrides
         let mut child = crate::sandbox::linux::spawn_bwrap_plan(&plan, None)
             .context("failed to launch `bwrap` inside isolated TUN netns")?;
 
-        let status = child.wait().await?;
+        let exit_res = crate::sandbox::wait_child_forwarding_signals(&mut child).await;
         tasks.abort_all();
+        if let Some(t) = forward_task {
+            t.abort();
+        }
+        if let Some(p) = forward_sock_path {
+            let _ = fs::remove_file(p);
+        }
 
-        Ok(status.code().unwrap_or(1))
+        exit_res
     }
 
     async fn forward_tun_tcp_to_gate(
@@ -520,8 +580,13 @@ mod linux_impl {
         let mut rep = [0u8; 4];
         unix.read_exact(&mut rep).await?;
         if rep[0] != 0x05 || rep[1] != 0x00 {
-            // Blocked by domain policy or Kill-Switch engaged -> cleanly close sandbox TCP stream
-            let _ = tcp_stream.shutdown().await;
+            // Blocked by domain policy or Kill-Switch engaged -> bound shutdown wait so a
+            // half-open sandbox socket cannot pin smoltcp buffers for 7200s.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                tcp_stream.shutdown(),
+            )
+            .await;
             return Ok(());
         }
         match rep[3] {
@@ -556,8 +621,9 @@ mod linux_impl {
 
     struct FakeDnsInner {
         next_offset: u32,
+        seq: u64,
         domain_to_ip: HashMap<String, Ipv4Addr>,
-        ip_to_domain: HashMap<Ipv4Addr, String>,
+        ip_to_domain: HashMap<Ipv4Addr, (String, u64)>,
     }
 
     impl FakeDnsTable {
@@ -584,6 +650,7 @@ mod linux_impl {
                 pool_size: host_count.max(1),
                 inner: Mutex::new(FakeDnsInner {
                     next_offset: 1,
+                    seq: 0,
                     domain_to_ip: HashMap::new(),
                     ip_to_domain: HashMap::new(),
                 }),
@@ -593,26 +660,48 @@ mod linux_impl {
         pub fn allocate(&self, domain: &str) -> Ipv4Addr {
             let key = domain.trim().trim_end_matches('.').to_ascii_lowercase();
             let mut guard = self.inner.lock().unwrap();
+            guard.seq = guard.seq.saturating_add(1);
+            let now = guard.seq;
             if let Some(&ip) = guard.domain_to_ip.get(&key) {
+                if let Some(entry) = guard.ip_to_domain.get_mut(&ip) {
+                    entry.1 = now;
+                }
                 return ip;
             }
-            let offset = guard.next_offset;
-            guard.next_offset = if offset >= self.pool_size {
-                1
+            let ip = if (guard.ip_to_domain.len() as u32) < self.pool_size {
+                let offset = guard.next_offset;
+                guard.next_offset = offset.saturating_add(1);
+                Ipv4Addr::from(self.base + offset)
             } else {
-                offset + 1
+                // Pool full: evict the least-recently-used IP instead of wrapping over hot domains
+                // (prevents a noisy sandbox from evicting `api.anthropic.com` for other sandboxes).
+                let lru_ip = guard
+                    .ip_to_domain
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(&ip, _)| ip)
+                    .unwrap_or_else(|| Ipv4Addr::from(self.base + 1));
+                if let Some((old_domain, _)) = guard.ip_to_domain.remove(&lru_ip) {
+                    guard.domain_to_ip.remove(&old_domain);
+                }
+                lru_ip
             };
-            let ip = Ipv4Addr::from(self.base + offset);
-            if let Some(old_domain) = guard.ip_to_domain.insert(ip, key.clone()) {
-                guard.domain_to_ip.remove(&old_domain);
-            }
+            guard.ip_to_domain.insert(ip, (key.clone(), now));
             guard.domain_to_ip.insert(key, ip);
             ip
         }
 
         pub fn lookup_domain(&self, ip: Ipv4Addr) -> Option<String> {
-            let guard = self.inner.lock().unwrap();
-            guard.ip_to_domain.get(&ip).cloned()
+            let mut guard = self.inner.lock().unwrap();
+            let next_seq = guard.seq.saturating_add(1);
+            if let Some((domain, ts)) = guard.ip_to_domain.get_mut(&ip) {
+                *ts = next_seq;
+                let out = domain.clone();
+                guard.seq = next_seq;
+                Some(out)
+            } else {
+                None
+            }
         }
     }
 
@@ -658,20 +747,36 @@ mod linux_impl {
         if domain.is_empty() {
             return None;
         }
+        // Names with bytes outside letters / digits / `-` / `_` never become Fake-IP mappings
+        // (and later Gate targets or log entries): answer NXDOMAIN.
+        let valid_name = crate::proxy::is_valid_hostname(&domain);
 
         let mut resp = Vec::with_capacity(q_end + 32);
         // Transaction ID
         resp.extend_from_slice(&query[0..2]);
-        // Flags: QR=1, Opcode=0, AA=0, TC=0, RD=copied, RA=1, RCODE=0
+        // Flags: QR=1, Opcode=0, AA=0, TC=0, RD=copied, RA=1, RCODE=0 (3 = NXDOMAIN)
         let rd = query[2] & 0x01;
         resp.push(0x80 | rd);
-        resp.push(0x80);
+        resp.push(if valid_name { 0x80 } else { 0x83 });
         // QDCOUNT = 1
         resp.extend_from_slice(&1u16.to_be_bytes());
 
+        if !valid_name {
+            resp.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+            resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+            resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+            resp.extend_from_slice(&query[12..q_end]);
+            return Some(resp);
+        }
+
         if qtype == 1 && qclass == 1 {
-            // A record -> return Fake-IPv4
-            let fake_ip = table.allocate(&domain);
+            // Keep `localhost` on loopback even when a runtime (Go/Node) queries DNS directly
+            // instead of `/etc/hosts`, so it never routes out through the proxy.
+            let answer_ip = if domain.eq_ignore_ascii_case("localhost") {
+                Ipv4Addr::LOCALHOST
+            } else {
+                table.allocate(&domain)
+            };
             resp.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1
             resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
             resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
@@ -683,7 +788,7 @@ mod linux_impl {
             resp.extend_from_slice(&1u16.to_be_bytes());
             resp.extend_from_slice(&60u32.to_be_bytes());
             resp.extend_from_slice(&4u16.to_be_bytes());
-            resp.extend_from_slice(&fake_ip.octets());
+            resp.extend_from_slice(&answer_ip.octets());
             Some(resp)
         } else {
             // AAAA / HTTPS / other -> NOERROR with 0 answers (forces immediate IPv4 Fake-IP use)
@@ -731,6 +836,27 @@ mod linux_impl {
         }
 
         #[test]
+        fn fake_dns_answers_nxdomain_for_names_with_invalid_bytes() {
+            let table = FakeDnsTable::from_cidr("198.18.0.0/15").unwrap();
+            let mut query = vec![
+                0x0A, 0x0B, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ];
+            for label in [&b"claude\x1b[31m"[..], b"ai"] {
+                query.push(label.len() as u8);
+                query.extend_from_slice(label);
+            }
+            query.push(0);
+            query.extend_from_slice(&1u16.to_be_bytes()); // QTYPE=A
+            query.extend_from_slice(&1u16.to_be_bytes());
+
+            let reply = build_fake_dns_reply(&query, &table).unwrap();
+            assert_eq!(&reply[0..2], &[0x0A, 0x0B]);
+            assert_eq!(reply[3] & 0x0F, 3); // RCODE=NXDOMAIN
+            assert_eq!(u16::from_be_bytes([reply[6], reply[7]]), 0); // ANCOUNT=0
+            assert!(table.lookup_domain(Ipv4Addr::new(198, 18, 0, 1)).is_none());
+        }
+
+        #[test]
         fn fake_dns_returns_empty_noerror_for_aaaa() {
             let table = FakeDnsTable::from_cidr("198.18.0.0/15").unwrap();
             let mut query = vec![
@@ -746,6 +872,34 @@ mod linux_impl {
             assert_eq!(&reply[0..2], &[0xAB, 0xCD]);
             assert_eq!(u16::from_be_bytes([reply[6], reply[7]]), 0); // ANCOUNT=0
             assert_eq!(reply[3] & 0x0F, 0); // RCODE=NOERROR
+        }
+
+        #[test]
+        fn fake_dns_evicts_lru_and_keeps_localhost_on_loopback() {
+            // /28 gives 14 usable Fake-IPs
+            let table = FakeDnsTable::from_cidr("198.18.0.0/28").unwrap();
+            let hot = table.allocate("api.anthropic.com");
+            let cold = table.allocate("cold.example.com");
+            for i in 0..12 {
+                table.allocate(&format!("fill-{i}.example.com"));
+            }
+            // Touch `hot` via lookup so `cold` is now the LRU entry
+            assert_eq!(table.lookup_domain(hot).as_deref(), Some("api.anthropic.com"));
+            let reused = table.allocate("new.example.com");
+            assert_eq!(reused, cold, "LRU entry must be evicted instead of hot domain");
+            assert_eq!(table.lookup_domain(hot).as_deref(), Some("api.anthropic.com"));
+
+            // `localhost` resolves to 127.0.0.1 instead of a Fake-IP
+            let mut query = vec![
+                0x55, 0x66, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ];
+            query.push(9);
+            query.extend_from_slice(b"localhost");
+            query.push(0);
+            query.extend_from_slice(&1u16.to_be_bytes());
+            query.extend_from_slice(&1u16.to_be_bytes());
+            let reply = build_fake_dns_reply(&query, &table).unwrap();
+            assert_eq!(&reply[reply.len() - 4..], &[127, 0, 0, 1]);
         }
     }
 }

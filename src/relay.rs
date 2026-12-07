@@ -4,16 +4,21 @@ use std::process::Stdio;
 use tokio::net::{TcpListener, UnixStream};
 
 /// Internal sandbox entrypoint (`sandbox-claude __sandbox-exec`).
-/// Runs INSIDE the Linux `bwrap --unshare-net` namespace:
-/// 1. Starts a lightweight loopback TCP -> host Unix Socket relay (zero external `socat` needed).
-/// 2. Injects `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` pointing to the relay.
+/// Runs INSIDE the Linux `bwrap` namespace:
+/// 1. Optionally starts a lightweight loopback TCP -> host Unix Socket relay (Proxy mode, zero `socat`).
+/// 2. Optionally starts an isolated in-sandbox `Xvfb` virtual desktop (+ WM + private D-Bus) for UI / Computer Use.
 /// 3. Spawns the target command (`claude` or shell) inheriting full TTY and returns its exit code.
 pub async fn run_internal_sandbox_exec(
     sock: Option<&Path>,
     target: &Path,
     proxy_token: Option<&str>,
+    ui_opts: Option<crate::ui_desktop::UiDesktopOptions>,
     args: &[String],
 ) -> Result<i32> {
+    let desktop = match ui_opts {
+        Some(opts) => Some(crate::ui_desktop::VirtualDesktop::start(&opts)?),
+        None => None,
+    };
     let mut http_proxy_url: Option<String> = None;
     let mut socks_proxy_url: Option<String> = None;
     let mut relay_task = None;
@@ -75,16 +80,20 @@ pub async fn run_internal_sandbox_exec(
     if let Some(s_url) = &socks_proxy_url {
         cmd.env("ALL_PROXY", s_url).env("all_proxy", s_url);
     }
+    if let Some(dt) = &desktop {
+        dt.apply_env(&mut cmd);
+    }
 
     let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to launch sandboxed target {}", target.display()))?;
 
-    let status = child.wait().await?;
+    let exit_res = crate::sandbox::wait_child_forwarding_signals(&mut child).await;
 
     if let Some(t) = relay_task {
         t.abort();
     }
+    drop(desktop);
 
-    Ok(status.code().unwrap_or(1))
+    exit_res
 }

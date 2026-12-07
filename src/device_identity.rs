@@ -5,6 +5,9 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use crate::guest_home_migration::{GuestHomeSync, sync_guest_home_references};
+use crate::sandbox::linux_host::{MountEntry, host_boot_time};
+
 pub const DEVICE_PROFILE_FILENAME: &str = "device-profile.json";
 pub const DEVICE_PROFILE_VERSION: u32 = 1;
 pub const VIRTUAL_UID: u32 = 1000;
@@ -34,12 +37,7 @@ const X86_CPU_MODELS: &[&str] = &[
     "AMD Ryzen 9 7900 12-Core Processor",
 ];
 
-const ARM_CPU_MODELS: &[(&str, &str, &str)] = &[
-    // (display label, CPU implementer, CPU part)
-    ("ARM Neoverse-N1", "0x41", "0xd0c"),
-    ("ARM Cortex-A76", "0x41", "0xd0b"),
-    ("ARM Cortex-A78", "0x41", "0xd41"),
-];
+const ARM_CPU_MODELS: &[&str] = &["ARM Neoverse-N1", "ARM Cortex-A76", "ARM Cortex-A78"];
 
 const CPU_CORE_CHOICES: &[u32] = &[4, 8, 12, 16];
 
@@ -50,10 +48,17 @@ const MEM_TOTAL_KB_CHOICES: &[u64] = &[16_192_448, 32_458_624, 65_128_704];
 ///
 /// Stored at `<pool_or_sandbox_dir>/device-profile.json` (mode 0600) so:
 /// 1. Real host identifiers (hostname, `/etc/machine-id`, `boot_id`, username, UID, SSH host keys,
-///    disk UUIDs, CPU/RAM specs) are never exposed inside the sandbox.
+///    disk UUIDs) are never exposed inside the bwrap sandbox.
 /// 2. Each isolated account keeps a stable, realistic, internally consistent virtual device
 ///    identity across sessions instead of empty or erratic per-launch random values.
 /// 3. Separate accounts (`sc account`) each receive distinct, non-correlated device identities.
+///
+/// `cpu_model`, `cpu_cores` and `mem_total_kb` size the macOS MicroVM only. The Linux bwrap
+/// sandbox no longer fakes CPU / RAM / uptime / kernel version: `sysinfo(2)`, `sched_getaffinity`,
+/// `MIDR_EL1` / `CPUID`, `CLOCK_BOOTTIME` and `uname(2)` reveal the real values anyway, and a
+/// `/proc` file contradicting them is a stronger fingerprint than the value itself (see
+/// [`crate::sandbox::linux_host`]). `kernel_cmdline` / `proc_version` are kept for profile
+/// compatibility; the bwrap sandbox renders both from the running kernel.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeviceProfile {
     pub version: u32,
@@ -63,6 +68,10 @@ pub struct DeviceProfile {
     pub gid: u32,
     pub machine_id: String,
     pub boot_id: String,
+    /// Host boot time (`btime`) `boot_id` belongs to: a new host boot gets a new `boot_id`, as on
+    /// a real machine, instead of one `boot_id` that survives every reboot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id_btime: Option<u64>,
     pub root_fs_uuid: String,
     #[serde(default = "default_hardware_uuid")]
     pub hardware_uuid: String,
@@ -95,7 +104,17 @@ impl DeviceProfile {
         let suffix: u16 = rng.r#gen();
         let hostname = format!("{}-{:04x}", prefix, suffix);
 
-        let username = VIRTUAL_USERNAMES[rng.gen_range(0..VIRTUAL_USERNAMES.len())].to_string();
+        let host_user = std::env::var("USER").ok();
+        let candidates: Vec<&str> = VIRTUAL_USERNAMES
+            .iter()
+            .copied()
+            .filter(|u| host_user.as_deref() != Some(*u))
+            .collect();
+        let username = if candidates.is_empty() {
+            VIRTUAL_USERNAMES[rng.gen_range(0..VIRTUAL_USERNAMES.len())].to_string()
+        } else {
+            candidates[rng.gen_range(0..candidates.len())].to_string()
+        };
 
         let machine_id = random_hex_bytes(&mut rng, 16);
         let boot_id = random_uuid_v4(&mut rng);
@@ -108,7 +127,7 @@ impl DeviceProfile {
         let uptime_base_sec = rng.gen_range(3_600..172_800);
 
         let (cpu_model, proc_version) = if cfg!(target_arch = "aarch64") {
-            let (label, _, _) = ARM_CPU_MODELS[rng.gen_range(0..ARM_CPU_MODELS.len())];
+            let label = ARM_CPU_MODELS[rng.gen_range(0..ARM_CPU_MODELS.len())];
             (
                 label.to_string(),
                 "Linux version 6.8.0-49-generic (buildd@bos03-arm64-018) \
@@ -140,6 +159,7 @@ impl DeviceProfile {
             gid: VIRTUAL_GID,
             machine_id,
             boot_id,
+            boot_id_btime: None,
             root_fs_uuid,
             hardware_uuid,
             mac_address,
@@ -213,10 +233,19 @@ impl DeviceProfile {
         format!("{}:100000:65536\n", self.username)
     }
 
-    pub fn render_fstab(&self) -> String {
+    /// `/etc/fstab` whose root entry uses the file system type (and btrfs subvolume) that
+    /// `/proc/self/mountinfo` shows for the host root, so the two agree.
+    pub fn render_fstab(&self, root: Option<&MountEntry>) -> String {
+        let fstype = root.map(|r| r.fstype.as_str()).unwrap_or("ext4");
+        let (opts, pass) = match (fstype, root.and_then(|r| r.btrfs_subvol())) {
+            ("btrfs", Some(subvol)) => (format!("rw,relatime,subvol=/{subvol}"), 0),
+            ("btrfs", None) => ("rw,relatime".to_string(), 0),
+            ("ext4", _) => ("errors=remount-ro".to_string(), 1),
+            _ => ("defaults".to_string(), 1),
+        };
         format!(
             "# /etc/fstab: static file system information.\n\
-             UUID={uuid} / ext4 errors=remount-ro 0 1\n",
+             UUID={uuid} / {fstype} {opts} 0 {pass}\n",
             uuid = self.root_fs_uuid
         )
     }
@@ -225,132 +254,37 @@ impl DeviceProfile {
         format!("{}\n", self.boot_id)
     }
 
-    pub fn render_cmdline(&self) -> String {
-        format!("{}\n", self.kernel_cmdline)
-    }
-
-    pub fn render_proc_version(&self) -> String {
-        format!("{}\n", self.proc_version)
-    }
-
-    pub fn render_uptime(&self) -> String {
-        // Add a small deterministic-looking fraction and realistic multi-core idle total
-        let up = self.uptime_base_sec as f64 + 17.42;
-        let idle = up * (self.cpu_cores.max(1) as f64) * 0.87;
-        format!("{:.2} {:.2}\n", up, idle)
-    }
-
-    pub fn render_cpuinfo(&self) -> String {
-        let cores = self.cpu_cores.clamp(1, 64);
-        let mut out = String::new();
-        if cfg!(target_arch = "aarch64") {
-            let (implementer, part) = ARM_CPU_MODELS
-                .iter()
-                .find(|(label, _, _)| *label == self.cpu_model)
-                .map(|(_, imp, p)| (*imp, *p))
-                .unwrap_or(("0x41", "0xd0c"));
-            for i in 0..cores {
-                out.push_str(&format!(
-                    "processor\t: {i}\n\
-                     BogoMIPS\t: 48.00\n\
-                     Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp\n\
-                     CPU implementer\t: {implementer}\n\
-                     CPU architecture: 8\n\
-                     CPU variant\t: 0x0\n\
-                     CPU part\t: {part}\n\
-                     CPU revision\t: 1\n\n"
-                ));
-            }
-        } else {
-            let is_amd = self.cpu_model.contains("AMD");
-            let vendor = if is_amd { "AuthenticAMD" } else { "GenuineIntel" };
-            let family = if is_amd { 25 } else { 6 };
-            let model = if is_amd { 97 } else { 183 };
-            let flags = "fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 \
-                         clflush mmx fxsr sse sse2 ss ht syscall nx pdpe1gb rdtscp lm constant_tsc \
-                         rep_good nopl xtopology tsc_reliable nonstop_tsc cpuid pni pclmulqdq ssse3 \
-                         fma cx16 sse4_1 sse4_2 x2apic movbe popcnt aes xsave avx f16c rdrand \
-                         lahf_lm abm bmi1 avx2 smep bmi2 erms rdseed adx sha_ni";
-            for i in 0..cores {
-                out.push_str(&format!(
-                    "processor\t: {i}\n\
-                     vendor_id\t: {vendor}\n\
-                     cpu family\t: {family}\n\
-                     model\t\t: {model}\n\
-                     model name\t: {name}\n\
-                     stepping\t: 1\n\
-                     microcode\t: 0x1000065\n\
-                     cpu MHz\t\t: 3400.000\n\
-                     cache size\t: 24576 KB\n\
-                     physical id\t: 0\n\
-                     siblings\t: {cores}\n\
-                     core id\t\t: {i}\n\
-                     cpu cores\t: {cores}\n\
-                     apicid\t\t: {i}\n\
-                     initial apicid\t: {i}\n\
-                     fpu\t\t: yes\n\
-                     fpu_exception\t: yes\n\
-                     cpuid level\t: 22\n\
-                     wp\t\t: yes\n\
-                     flags\t\t: {flags}\n\
-                     bogomips\t: 6800.00\n\
-                     clflush size\t: 64\n\
-                     cache_alignment\t: 64\n\
-                     address sizes\t: 46 bits physical, 48 bits virtual\n\
-                     power management:\n\n",
-                    name = self.cpu_model
-                ));
-            }
+    /// `/proc/cmdline` for the kernel that is really running (`uname -r`), booting the
+    /// synthetic root UUID with the host root's file system options.
+    pub fn render_cmdline(&self, kernel_release: &str, root: Option<&MountEntry>) -> String {
+        let mut out = format!(
+            "BOOT_IMAGE=/boot/vmlinuz-{kernel_release} root=UUID={} rw",
+            self.root_fs_uuid
+        );
+        if let Some(subvol) = root.and_then(|r| r.btrfs_subvol()) {
+            out.push_str(&format!(" rootflags=subvol={subvol}"));
         }
+        out.push_str(" quiet\n");
         out
     }
 
-    pub fn render_meminfo(&self) -> String {
-        let total = self.mem_total_kb.max(4_194_304);
-        let mem_free = total / 4;
-        let buffers = total / 32;
-        let cached = total / 3;
-        let mem_avail = mem_free + buffers + (cached * 3 / 4);
-        let active = total / 3;
-        let inactive = total / 4;
-        let anon_pages = total / 5;
-        let mapped = total / 16;
-        let shmem = total / 64;
-        let slab = total / 20;
-        let s_reclaimable = slab * 2 / 3;
-        let s_unreclaim = slab - s_reclaimable;
-        let swap_total = 4_194_304u64;
-        let swap_free = swap_total;
-
-        format!(
-            "MemTotal:       {total:>8} kB\n\
-             MemFree:        {mem_free:>8} kB\n\
-             MemAvailable:   {mem_avail:>8} kB\n\
-             Buffers:        {buffers:>8} kB\n\
-             Cached:         {cached:>8} kB\n\
-             SwapCached:            0 kB\n\
-             Active:         {active:>8} kB\n\
-             Inactive:       {inactive:>8} kB\n\
-             Active(anon):   {anon_pages:>8} kB\n\
-             Inactive(anon):    32768 kB\n\
-             Active(file):   {cached:>8} kB\n\
-             Inactive(file): {buffers:>8} kB\n\
-             Unevictable:           0 kB\n\
-             Mlocked:               0 kB\n\
-             SwapTotal:      {swap_total:>8} kB\n\
-             SwapFree:       {swap_free:>8} kB\n\
-             Dirty:               128 kB\n\
-             Writeback:             0 kB\n\
-             AnonPages:      {anon_pages:>8} kB\n\
-             Mapped:         {mapped:>8} kB\n\
-             Shmem:          {shmem:>8} kB\n\
-             KReclaimable:   {s_reclaimable:>8} kB\n\
-             Slab:           {slab:>8} kB\n\
-             SReclaimable:   {s_reclaimable:>8} kB\n\
-             SUnreclaim:     {s_unreclaim:>8} kB\n\
-             KernelStack:       12288 kB\n\
-             PageTables:        24576 kB\n"
-        )
+    /// Ties `boot_id` to the host boot it was issued for: a different host boot time (beyond
+    /// clock-adjustment jitter) issues a fresh random `boot_id`. Returns true when changed.
+    pub fn sync_boot_id_with_host_boot(&mut self, host_btime: u64) -> bool {
+        const JITTER_SECS: u64 = 300;
+        match self.boot_id_btime {
+            Some(prev) if prev.abs_diff(host_btime) <= JITTER_SECS => false,
+            Some(_) => {
+                self.boot_id = random_uuid_v4(&mut rand::thread_rng());
+                self.boot_id_btime = Some(host_btime);
+                true
+            }
+            // Profiles from before this field: adopt the current boot, keep the boot_id.
+            None => {
+                self.boot_id_btime = Some(host_btime);
+                true
+            }
+        }
     }
 }
 
@@ -362,14 +296,24 @@ pub fn profile_path_for_sandbox_home(sandbox_home: &Path) -> PathBuf {
         .join(DEVICE_PROFILE_FILENAME)
 }
 
+/// True when `name` is one of the virtual usernames [`DeviceProfile::generate`] can pick.
+pub fn is_known_virtual_username(name: &str) -> bool {
+    VIRTUAL_USERNAMES.contains(&name)
+}
+
 /// Loads an existing persisted `DeviceProfile`, or generates and persists a new one (0600).
 pub fn load_or_create_profile(sandbox_home: &Path) -> Result<DeviceProfile> {
     let path = profile_path_for_sandbox_home(sandbox_home);
     if path.is_file() {
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(profile) = serde_json::from_str::<DeviceProfile>(&raw) {
+            if let Ok(mut profile) = serde_json::from_str::<DeviceProfile>(&raw) {
                 if profile.is_valid() {
-                    if !raw.contains("\"mac_address\"") || !raw.contains("\"hardware_uuid\"") {
+                    let boot_changed = host_boot_time()
+                        .is_some_and(|bt| profile.sync_boot_id_with_host_boot(bt));
+                    if boot_changed
+                        || !raw.contains("\"mac_address\"")
+                        || !raw.contains("\"hardware_uuid\"")
+                    {
                         let _ = save_profile(&path, &profile);
                     }
                     return Ok(profile);
@@ -378,17 +322,48 @@ pub fn load_or_create_profile(sandbox_home: &Path) -> Result<DeviceProfile> {
         }
     }
 
-    let profile = DeviceProfile::generate();
+    let mut profile = DeviceProfile::generate();
+    profile.boot_id_btime = host_boot_time();
     save_profile(&path, &profile)?;
     Ok(profile)
 }
 
-/// Generates a fresh `DeviceProfile` and overwrites the stored profile for `<sandbox_home>`.
-pub fn regenerate_profile(sandbox_home: &Path) -> Result<DeviceProfile> {
+/// A rotated device profile together with what had to be rewritten inside the sandbox home.
+#[derive(Debug, Clone)]
+pub struct RotationOutcome {
+    pub profile: DeviceProfile,
+    /// Stale `/home/<previous user>` references re-pointed at the new virtual user's home.
+    pub guest_home_sync: GuestHomeSync,
+}
+
+/// Generates a fresh `DeviceProfile`, overwrites the stored profile for `<sandbox_home>` and
+/// migrates the sandbox home so everything the previous virtual user installed (e.g. the absolute
+/// `~/.local/bin/claude` symlink) stays reachable under the new guest `$HOME`.
+pub fn rotate_profile(sandbox_home: &Path) -> Result<RotationOutcome> {
     let path = profile_path_for_sandbox_home(sandbox_home);
-    let profile = DeviceProfile::generate();
+    // Read the previous profile first: it is the authoritative "old guest home" for the migration.
+    let previous = load_existing_profile(sandbox_home);
+    let previous_home = previous.as_ref().map(|p| p.guest_home());
+    let mut profile = DeviceProfile::generate();
+    if let Some(prev) = &previous {
+        for _ in 0..8 {
+            if profile.username != prev.username {
+                break;
+            }
+            profile = DeviceProfile::generate();
+        }
+    }
+    profile.boot_id_btime = host_boot_time();
     save_profile(&path, &profile)?;
-    Ok(profile)
+    let guest_home_sync = sync_guest_home_references(
+        sandbox_home,
+        &profile.guest_home(),
+        previous_home.as_deref(),
+    )?;
+    Ok(RotationOutcome {
+        profile,
+        guest_home_sync,
+    })
 }
 
 /// Loads an existing `DeviceProfile` if present without creating one.
@@ -403,13 +378,23 @@ pub fn load_existing_profile(sandbox_home: &Path) -> Option<DeviceProfile> {
     }
 }
 
-fn save_profile(path: &Path, profile: &DeviceProfile) -> Result<()> {
+pub(crate) fn save_profile(path: &Path, profile: &DeviceProfile) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     let rendered = serde_json::to_string_pretty(profile)?;
-    fs::write(path, rendered)
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("failed to write device profile {}", path.display()))?;
+    f.write_all(rendered.as_bytes())
         .with_context(|| format!("failed to write device profile {}", path.display()))?;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     Ok(())
@@ -498,17 +483,49 @@ mod tests {
             p.username, p.username, p.username
         )));
         assert!(p.render_group().contains(&format!("{}:x:1000:", p.username)));
-        assert!(p.render_fstab().contains(&p.root_fs_uuid));
-        assert!(p.render_cmdline().contains(&p.root_fs_uuid));
+        assert!(p.render_fstab(None).contains(&format!("UUID={} / ext4", p.root_fs_uuid)));
+        let cmdline = p.render_cmdline("6.12.4-arch1-1", None);
+        assert_eq!(
+            cmdline,
+            format!("BOOT_IMAGE=/boot/vmlinuz-6.12.4-arch1-1 root=UUID={} rw quiet\n", p.root_fs_uuid)
+        );
+    }
 
-        let cpu = p.render_cpuinfo();
-        let proc_count = cpu.lines().filter(|l| l.starts_with("processor\t:")).count();
-        assert_eq!(proc_count, p.cpu_cores as usize);
+    #[test]
+    fn fstab_and_cmdline_follow_host_root_filesystem() {
+        let p = DeviceProfile::generate();
+        let root = MountEntry {
+            mount_point: "/".into(),
+            fstype: "btrfs".into(),
+            source: "/dev/nvme0n1p5".into(),
+            super_opts: "rw,compress=zstd:1,ssd,subvolid=256,subvol=/@".into(),
+        };
+        let fstab = p.render_fstab(Some(&root));
+        assert!(
+            fstab.contains(&format!("UUID={} / btrfs rw,relatime,subvol=/@ 0 0", p.root_fs_uuid)),
+            "{fstab}"
+        );
+        let cmdline = p.render_cmdline("7.2.13-2-3-fairydust-ARCH+", Some(&root));
+        assert!(cmdline.contains("vmlinuz-7.2.13-2-3-fairydust-ARCH+ "), "{cmdline}");
+        assert!(cmdline.contains(" rootflags=subvol=@ "), "{cmdline}");
+        assert!(!cmdline.contains("splash") && !cmdline.contains("generic"), "{cmdline}");
+    }
 
-        let mem = p.render_meminfo();
-        assert!(mem.contains(&format!("MemTotal:")));
-        assert!(mem.contains(&p.mem_total_kb.to_string()));
-        assert!(mem.contains("MemAvailable:"));
+    #[test]
+    fn boot_id_changes_only_on_new_host_boot() {
+        let mut p = DeviceProfile::generate();
+        let original = p.boot_id.clone();
+        // Legacy profile without a recorded boot: adopt it, keep boot_id
+        assert!(p.sync_boot_id_with_host_boot(1_000_000));
+        assert_eq!(p.boot_id, original);
+        // Same boot, small clock adjustment
+        assert!(!p.sync_boot_id_with_host_boot(1_000_007));
+        assert_eq!(p.boot_id, original);
+        // Host rebooted
+        assert!(p.sync_boot_id_with_host_boot(1_090_000));
+        assert_ne!(p.boot_id, original);
+        assert_eq!(p.boot_id_btime, Some(1_090_000));
+        assert_eq!(&p.boot_id[14..15], "4");
     }
 
     #[test]
@@ -525,7 +542,7 @@ mod tests {
         let p2 = load_or_create_profile(&home).unwrap();
         assert_eq!(p1, p2);
 
-        let p3 = regenerate_profile(&home).unwrap();
+        let p3 = rotate_profile(&home).unwrap().profile;
         assert_ne!(p1.machine_id, p3.machine_id);
         assert_ne!(p1.boot_id, p3.boot_id);
 

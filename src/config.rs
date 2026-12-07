@@ -10,6 +10,7 @@ pub struct Config {
     pub network: NetworkConfig,
     pub filesystem: FilesystemConfig,
     pub sandbox: SandboxConfig,
+    pub ui: UiConfig,
     pub privacy: PrivacyConfig,
     /// macOS-only settings (ignored on Linux).
     pub macos: MacOsConfig,
@@ -137,6 +138,60 @@ impl std::fmt::Display for SidecarEngine {
     }
 }
 
+/// Host -> sandbox TCP port forwarding (`[network.port_forward]`, Linux TUN).
+///
+/// The Gate always refuses loopback / private targets (sandbox -> host). Host -> sandbox
+/// forwarding is available by default (`enabled = true`) but forwards nothing until ports are
+/// listed in `ports` or requested with `sc port forward`; `enabled = false` removes the
+/// capability entirely (no forward socket exists, the sandbox netns is unreachable from the host).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortForwardConfig {
+    /// Serve the netns forward socket so the host can reach sandbox ports (default true).
+    pub enabled: bool,
+    /// Forwards started with every session: `"3000"` or `"8080:3000"` (host:sandbox).
+    pub ports: Vec<String>,
+    /// Host address the forwards listen on (default `127.0.0.1`; `0.0.0.0` exposes them to the LAN).
+    pub bind: String,
+}
+
+impl Default for PortForwardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ports: Vec::new(),
+            bind: "127.0.0.1".to_string(),
+        }
+    }
+}
+
+/// Startup TUN connectivity preflight mode (`[network.tun] preflight`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TunPreflightMode {
+    /// Reuse the shared egress daemon's recent verified end-to-end health and run only a fast
+    /// local TUN/Gate liveness check (~3 ms); fall back to a full remote TLS probe when stale or
+    /// unverified (default).
+    Auto,
+    /// Always run a full remote TLS handshake to `check_host:check_port` on every launch.
+    Always,
+}
+
+impl Default for TunPreflightMode {
+    fn default() -> Self {
+        TunPreflightMode::Auto
+    }
+}
+
+impl std::fmt::Display for TunPreflightMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TunPreflightMode::Auto => write!(f, "auto"),
+            TunPreflightMode::Always => write!(f, "always"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TunConfig {
@@ -152,9 +207,11 @@ pub struct TunConfig {
     pub mtu: u16,
     /// Fake-DNS IPv4 pool CIDR (default: "198.18.0.0/15").
     pub fake_ip_cidr: String,
-    /// Hostname verified through TUN on every launch before starting Claude Code (default: "claude.ai").
+    /// Startup preflight mode: "auto" (reuse recent daemon health + fast local check) or "always".
+    pub preflight: TunPreflightMode,
+    /// Hostname verified through TUN before starting Claude Code (default: "claude.ai").
     pub check_host: String,
-    /// Port verified through TUN on every launch (default: 443).
+    /// Port verified through TUN (default: 443).
     pub check_port: u16,
     /// Timeout in seconds for the startup TUN connectivity check (default: 8).
     pub check_timeout_sec: u64,
@@ -191,6 +248,10 @@ pub struct NetworkConfig {
     pub mode: NetworkMode,
     /// Share a single background network egress daemon (one `tun0` netns + one sidecar + one kill-switch)
     /// across all sandbox-claude instances (default: true).
+    ///
+    /// Sharing the egress also shares the network namespace: every sandbox (across accounts) can
+    /// reach the others' loopback listeners and abstract Unix sockets. `false` gives each session
+    /// its own `tun0` netns.
     pub shared_egress: bool,
     /// Sandbox-side network stack: "proxy" (HTTP+SOCKS5, Linux+macOS) or "tun" (rootless tun0, Linux).
     pub stack: SandboxNetStack,
@@ -205,9 +266,10 @@ pub struct NetworkConfig {
     pub allow_domains: Vec<String>,
     /// Block connections to RFC1918 / loopback / link-local / cloud metadata IPs.
     pub block_private_ips: bool,
-    /// Allow direct IP literal targets (default false to prevent whitelist bypass).
+    /// Allow direct IP literal targets (default true in `open` mode; set false in strict/dev to prevent whitelist bypass).
     pub allow_ip_literals: bool,
     pub tun: TunConfig,
+    pub port_forward: PortForwardConfig,
     pub sidecar: SidecarConfig,
     pub killswitch: KillSwitchConfig,
 }
@@ -220,15 +282,18 @@ pub struct KillSwitchConfig {
     pub watch_host_network: bool,
     /// Periodic upstream health probe interval in seconds (0 = disable periodic probe).
     pub probe_interval_sec: u64,
-    /// Number of consecutive probe/request failures before tripping the kill-switch.
+    /// Consecutive failures before tripping the kill-switch: either of the upstream hop (proxy
+    /// unreachable, handshake or authentication failed) or of the end-to-end probe. A single
+    /// target refusing or timing out never counts.
     pub max_consecutive_failures: u32,
-    /// Optional TCP probe target (host:port) dialed through upstream when probing.
+    /// TLS endpoint (host:port) for the end-to-end probe: a ClientHello goes out through the
+    /// upstream and a ServerHello must come back. Runs every max(probe_interval_sec, 30) seconds.
     pub probe_target: String,
     /// Lock initial egress IP on startup and trip if it drifts (uses egress_check_url).
     pub pin_egress_ip: bool,
     /// HTTP URL returning plain-text client IP (only used when `pin_egress_ip = true`).
     pub egress_check_url: String,
-    /// Recovery policy after tripping: manual (default) or auto.
+    /// Recovery policy after tripping: auto (default) or manual.
     pub recovery: RecoveryMode,
     /// Stability cooldown seconds required before auto-recovery (when recovery = auto).
     pub cooldown_sec: u64,
@@ -337,6 +402,80 @@ pub struct SandboxConfig {
     pub timezone: Option<String>,
 }
 
+/// In-sandbox virtual desktop (`Xvfb`) and built-in Computer Use MCP configuration (Linux).
+///
+/// Never exposes the host X11/Wayland display or D-Bus session into the sandbox: an isolated
+/// in-memory `Xvfb` display (with per-session random MIT-MAGIC-COOKIE auth and `-displayfd`)
+/// runs inside the sandbox, paired with `sc __computer-use-mcp` for screenshot verification
+/// and mouse/keyboard control.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Enable the in-sandbox virtual desktop (`Xvfb`) and built-in Computer Use MCP (default: false).
+    pub enabled: bool,
+    /// Virtual screen width in pixels (default: 1280; range 320..=3840).
+    pub width: u16,
+    /// Virtual screen height in pixels (default: 800; range 240..=2160).
+    pub height: u16,
+    /// Dedicated private `/dev/shm` tmpfs size in MiB inside the sandbox (default: 256; 0 = disabled).
+    pub shm_size_mb: u32,
+    /// Window manager launched inside `Xvfb`: `"auto"` (prefers `openbox`, then `fluxbox`),
+    /// `"none"`, or an explicit binary name/path.
+    pub window_manager: String,
+    /// Launch an isolated in-sandbox session D-Bus (`dbus-launch`) when available (default: true).
+    pub dbus: bool,
+    /// Force Mesa software OpenGL (`LIBGL_ALWAYS_SOFTWARE=1`, `GALLIUM_DRIVER=llvmpipe`) (default: true).
+    pub software_gl: bool,
+    /// Automatically inject the built-in Computer Use MCP server into Claude Code via `--mcp-config` (default: true).
+    pub auto_register_mcp: bool,
+    /// Append concise virtual-desktop routing guidance to Claude Code via `--append-system-prompt`
+    /// so GUI debugging, browser inspection, and computer-use tasks automatically route to `virtual-desktop` (default: true).
+    pub inject_system_prompt: bool,
+    /// Draw a subtle crosshair cursor overlay onto screenshots so vision models see exact pointer coordinates (default: true).
+    pub draw_cursor: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            width: 1280,
+            height: 800,
+            shm_size_mb: 256,
+            window_manager: "auto".to_string(),
+            dbus: true,
+            software_gl: true,
+            auto_register_mcp: true,
+            inject_system_prompt: true,
+            draw_cursor: true,
+        }
+    }
+}
+
+impl UiConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !(320..=3840).contains(&self.width) {
+            anyhow::bail!(
+                "invalid `[ui] width` {}: expected 320..=3840",
+                self.width
+            );
+        }
+        if !(240..=2160).contains(&self.height) {
+            anyhow::bail!(
+                "invalid `[ui] height` {}: expected 240..=2160",
+                self.height
+            );
+        }
+        if self.shm_size_mb > 4096 {
+            anyhow::bail!(
+                "invalid `[ui] shm_size_mb` {}: expected 0..=4096 MiB",
+                self.shm_size_mb
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrivacyConfig {
@@ -347,7 +486,9 @@ pub struct PrivacyConfig {
     /// `/etc/fstab`, `/etc/crypttab`, `/etc/machine-info`, `/etc/mailname`, `/etc/ssh`,
     /// `/proc/sys/kernel/random/boot_id`, `/proc/cmdline`, and `/proc/version`.
     pub mask_os_identity: bool,
-    /// Spoof `/proc/cpuinfo`, `/proc/meminfo`, and `/proc/uptime` using the account's virtual profile.
+    /// Hide hardware inventories in `/proc` (input devices, sound cards, PCI/SCSI buses, IRQs,
+    /// modules, kallsyms, iomem, kernel config) and trim `/proc/partitions` / `/proc/diskstats`
+    /// to the devices backing visible mounts. CPU / RAM / uptime stay real: syscalls reveal them.
     pub mask_hardware_info: bool,
     /// Omit `SANDBOX_CLAUDE_*` marker env vars and mount internal binaries at neutral guest paths.
     pub hide_sandbox_markers: bool,
@@ -457,6 +598,7 @@ impl Default for Config {
             network: NetworkConfig::default(),
             filesystem: FilesystemConfig::default(),
             sandbox: SandboxConfig::default(),
+            ui: UiConfig::default(),
             privacy: PrivacyConfig::default(),
             macos: MacOsConfig::default(),
             env: EnvConfig::default(),
@@ -485,6 +627,7 @@ impl Default for TunConfig {
             prefix_len: 24,
             mtu: 1500,
             fake_ip_cidr: "198.18.0.0/15".to_string(),
+            preflight: TunPreflightMode::Auto,
             check_host: "claude.ai".to_string(),
             check_port: 443,
             check_timeout_sec: 8,
@@ -511,7 +654,7 @@ impl Default for SidecarConfig {
 impl Default for NetworkConfig {
     fn default() -> Self {
         Self {
-            mode: NetworkMode::Strict,
+            mode: NetworkMode::Open,
             shared_egress: true,
             stack: SandboxNetStack::Proxy,
             upstream: String::new(),
@@ -528,10 +671,11 @@ impl Default for NetworkConfig {
                 "static.crates.io".to_string(),
             ],
             block_private_ips: true,
-            allow_ip_literals: false,
+            allow_ip_literals: true,
             tun: TunConfig::default(),
             sidecar: SidecarConfig::default(),
             killswitch: KillSwitchConfig::default(),
+            port_forward: PortForwardConfig::default(),
         }
     }
 }
@@ -1081,9 +1225,38 @@ pub fn write_default_config(path: &Path, force: bool) -> Result<Vec<PathBuf>> {
 pub fn save_config(path: &Path, cfg: &Config) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let content = render_annotated_config(cfg);
-    fs::write(path, content)?;
+    // Atomic write with strict 0600 permissions (config.toml may contain upstream proxy credentials).
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let tmp_path = path.with_file_name(format!(".{file_name}.tmp-{}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp_path, &content)?;
+    }
+    fs::rename(&tmp_path, path)?;
     Ok(())
 }
 
@@ -1210,13 +1383,15 @@ disable_nested_sandbox = {disable_nested_sandbox}
 
 [network]
 # 域名放行模式：
-# - "strict"：仅放行 Anthropic/Claude 官方域名 + 下方 allow_domains（最安全，推荐）
-# - "dev"   ：在 strict 基础上额外放行常见开发源（GitHub/npm/PyPI/crates.io/Go/Debian 等）
-# - "open"  ：放行所有域名（仍强制走独立出口、拦截私网 IP，并受 Kill-Switch 管控）
+# - "open"  （默认）：放行所有外部网站（仍强制走独立出口、拦截私网 IP，并受 Kill-Switch 管控）
+# - "dev"   ：仅放行 Anthropic/Claude 官方域名 + 常见开发源（GitHub/npm/PyPI/crates.io/Go/Debian 等）+ allow_domains
+# - "strict"：仅放行 Anthropic/Claude 官方域名 + 下方 allow_domains（最严格）
 mode = {mode}
 
 # 所有 sandbox-claude 实例是否共用同一个后台出口守护进程（单份 tun0 + 单份 Sidecar + 单份 Kill-Switch）
 # true（推荐）：多开 Claude Code 窗口共用一个 tun0 出口，省资源、秒启动、一键统一断网/热重载
+# ⚠️ 共用出口 = 共用同一个网络命名空间：所有沙盒（含不同账号）的 127.0.0.1 监听端口与
+#    abstract Unix socket 互相可达。需要账号/项目间网络隔离时设为 false（每个会话独立 tun0）。
 shared_egress = {shared_egress}
 
 # 沙盒网络栈（启动强门禁要求必须配置为 "tun" 才允许启动）：
@@ -1240,8 +1415,27 @@ allow_domains = {allow_domains}
 # 是否封禁内网/回环/链路本地/云元数据 IP（RFC1918、127.0.0.0/8、169.254.169.254 等，防 SSRF 访问宿主机内网）
 block_private_ips = {block_private_ips}
 
-# 是否允许直接访问 IP 字面量（默认 false，防止绕过域名白名单）
+# 是否允许直接访问 IP 字面量（默认 true；strict/dev 模式下设为 false 可防止绕过域名白名单）
+# 私网 / 回环 / 云元数据 IP 仍由 block_private_ips 拦截
 allow_ip_literals = {allow_ip_literals}
+
+
+[network.port_forward]
+# 宿主机 -> 沙盒端口转发（Linux tun 模式）。沙盒在独立网络命名空间里，内部监听的端口只有被转发后宿主机才能访问；
+# 沙盒 -> 宿主机方向始终由 Gate 拦截回环 / 私网地址（block_private_ips）。
+# - true（默认）：提供转发能力，但默认不转发任何端口（见下方 ports 与 `sc port forward`）
+# - false：彻底关闭转发能力，宿主机无法访问沙盒内任何端口
+# 修改 enabled 后需关闭所有会话再 `sc net restart`
+enabled = {pf_enabled}
+
+# 每次 `sc` / `sc shell` 会话期间自动转发的端口（默认为空，即不转发；需 enabled = true）：
+# - "3000"      ：宿主机 127.0.0.1:3000 -> 沙盒 127.0.0.1:3000
+# - "8080:3000" ：宿主机 127.0.0.1:8080 -> 沙盒 127.0.0.1:3000
+# 临时转发可用 `sc port forward 3000`，查看沙盒内监听端口用 `sc port ls`
+ports = {pf_ports}
+
+# 转发在宿主机上监听的地址（默认 "127.0.0.1"；"0.0.0.0" 会暴露给局域网）
+bind = {pf_bind}
 
 
 [network.tun]
@@ -1263,7 +1457,12 @@ mtu = {tun_mtu}
 # 内置 Fake-DNS 分配的虚拟 IPv4 地址段（RFC 2544 保留段，默认 198.18.0.0/15）
 fake_ip_cidr = {fake_ip_cidr}
 
-# 每次启动沙盒前真实经由 TUN 探测连通性的目标域名（不通则拒绝启动 Claude Code）
+# 启动前连通性探测策略：
+# - "auto"  （默认）：共享守护进程处于 Active 且近期已通过端到端探活时，仅做本地 tun0/Gate 毫秒级存活检查（秒启动）；过期或未验证时自动执行完整远端 TLS 探活
+# - "always"：每次启动 `sc` / `sc shell` 都强制经 TUN 对下方 check_host:check_port 执行完整远端 TLS 握手
+preflight = {tun_preflight}
+
+# 启动前经由 TUN 探测连通性的目标域名（不通则拒绝启动）
 check_host = {check_host}
 
 # 启动前连通性探测的目标端口（默认 443，验证真实 TLS ServerHello 握手）
@@ -1287,11 +1486,12 @@ binary = {sidecar_binary}
 # 沙盒专属代理配置文件路径（建议放在 ~/.config/sandbox-claude/proxies/ 下，内含各引擎示例文件）
 config = {sidecar_config}
 
-# 仅当 sanitize_config = false 时需要手动指定 Sidecar 暴露的本地代理地址（如 "socks5h://127.0.0.1:10808"）
+# 仅当 sanitize_config = false 时需要手动指定 Sidecar 暴露的本地代理地址（如 "socks5h://127.0.0.1:10808"）。
+# 本机任何进程都能连 127.0.0.1：请在 Sidecar 入站上开启认证，并把凭据写进 URL（socks5h://用户名:密码@127.0.0.1:10808）
 inbound_url = {sidecar_inbound_url}
 
 # 自动净化代理配置副本（强烈推荐 true）：
-# 自动移除宿主机 TUN / 局域网端口 / 控制面板，改写为临时随机 127.0.0.1 SOCKS5 入站，绝不与宿主机冲突
+# 自动移除宿主机 TUN / 局域网端口 / 控制面板，改写为临时随机 127.0.0.1 SOCKS5 入站（每次启动随机用户名 / 密码），绝不与宿主机冲突
 sanitize_config = {sidecar_sanitize}
 
 # 是否自动将 Sidecar 底层出站绑定到宿主机物理网卡 IP（零 root，绕过宿主机全局 TUN 如 singbox_tun/Clash TUN 的流量劫持）
@@ -1311,13 +1511,16 @@ enabled = {ks_enabled}
 # 是否监听宿主机 OS 网卡/IP/路由变动事件（Linux Netlink / macOS PF_ROUTE），波动时毫秒级切断沙盒网
 watch_host_network = {ks_watch_host}
 
-# 后台上游健康探活与 Sidecar 存活巡检间隔（秒；0 表示关闭定时探活）
+# Sidecar 存活巡检间隔（秒；0 表示关闭定时巡检与探活）。端到端 TLS 探活取 max(本值, 30) 秒，
+# 失败后按本值加密重试；开启 pin_egress_ip 时每个间隔查询一次出口 IP
 probe_interval_sec = {ks_probe_interval}
 
-# 连续探活或代理拨号失败多少次后触发断网熔断
+# 连续失败多少次后触发断网熔断：Gate 连不上上游代理 / 握手或认证失败，或端到端探活失败。
+# 单个目标被拒绝、超时、解析失败不计入（目标由沙盒决定，且说明不了出口是否健康）
 max_consecutive_failures = {ks_max_failures}
 
-# 定时探活测试目标（host:port，严格经由独立上游拨号）
+# 端到端探活目标（host:port，须为 TLS 服务）：经独立上游发送 TLS ClientHello，必须收到 ServerHello。
+# 只连通 TCP 不算数——xray 等 Sidecar 在远端还没连上时就会回复 SOCKS CONNECT 成功
 probe_target = {ks_probe_target}
 
 # 是否锁定启动时的公网出口 IP；若出口 IP 漂移则立刻熔断（需配合 egress_check_url）
@@ -1336,10 +1539,12 @@ cooldown_sec = {ks_cooldown}
 
 
 [filesystem]
-# 是否将工作区 `.git/hooks` 强制设为只读，防止沙盒内写入恶意 Git Hook 逃逸到宿主机
+# Git 逃逸防护：`.git`（含子模块 / 工作树）的 config / hooks 只读挂载，退出后审计并隔离沙盒新建的
+# 嵌套仓库、gitlink 与重定向文件，防止宿主机下一次 `git status` 执行沙盒写入的命令
 protect_git_hooks = {protect_git_hooks}
 
-# 额外只读挂载到沙盒内的宿主机路径列表（支持 `~/...`）
+# 旧版：额外只读挂载到沙盒内的宿主机路径列表（支持 `~/...`），按宿主机原路径挂载，
+# 会让沙盒看到真实家目录路径；新配置请改用下方可指定 guest 路径的 [[filesystem.mounts]]
 extra_ro_binds = {extra_ro_binds}
 
 # 工作区内需要屏蔽隐藏的相对路径（文件映射为 /dev/null，目录覆盖为空 tmpfs，例如 [".env", "secrets/"]）
@@ -1376,6 +1581,37 @@ shell = {sandbox_shell}
 {sandbox_timezone_line}
 
 
+[ui]
+# 【Linux】沙盒内虚拟桌面（Xvfb）与内置 Computer Use MCP（截屏验证 + 键鼠交互，零宿主机桌面透传）
+# 也可在单次启动时通过 `sc --ui` / `sc shell --ui` 临时开启
+enabled = {ui_enabled}
+
+# 虚拟屏幕逻辑分辨率（建议 1280x800 或 1024x768，1:1 像素坐标更利于视觉模型精准点击）
+width = {ui_width}
+height = {ui_height}
+
+# 沙盒私有 /dev/shm 大小（MiB，默认 256；供 Chromium / Electron / X11 MIT-SHM 使用，0 表示不挂载）
+shm_size_mb = {ui_shm_size_mb}
+
+# 虚拟桌面窗口管理器："auto"（优先 openbox，其次 fluxbox）、"none" 或指定命令路径
+window_manager = {ui_window_manager}
+
+# 是否在沙盒内启动独立私有 D-Bus（dbus-launch），避免 GTK / Qt / Electron 报错
+dbus = {ui_dbus}
+
+# 是否强制启用 Mesa 软件 OpenGL（LIBGL_ALWAYS_SOFTWARE=1，无 /dev/dri 时渲染 WebGL / GUI）
+software_gl = {ui_software_gl}
+
+# 启动 Claude Code 时自动通过 --mcp-config 注入内置 `virtual-desktop` MCP（不修改 ~/.claude.json）
+auto_register_mcp = {ui_auto_register_mcp}
+
+# 启动 Claude Code 时附加简短能力路由提示（--append-system-prompt），让 GUI 调试 / 截屏 / computer-use 自动使用 virtual-desktop MCP
+inject_system_prompt = {ui_inject_system_prompt}
+
+# 截屏时在当前光标位置叠加十字准星，帮助视觉模型对齐点击坐标
+draw_cursor = {ui_draw_cursor}
+
+
 [privacy]
 # Linux 设备指纹屏蔽与按账号持久化虚拟设备画像（总开关，推荐 true）
 # 每个账号池会自动生成一份固定、逼真且自洽的虚拟设备身份（pools/<account>/device-profile.json）
@@ -1386,7 +1622,8 @@ enabled = {privacy_enabled}
 # /etc/crypttab、/etc/ssh(空 tmpfs)、/proc/sys/kernel/random/boot_id、/proc/cmdline、/proc/version
 mask_os_identity = {privacy_mask_os_identity}
 
-# 伪造硬件与运行态 proc 信息：/proc/cpuinfo（与当前架构一致）、/proc/meminfo、/proc/uptime
+# 隐藏硬件清单：/proc 下的输入设备、声卡、PCI/SCSI、中断、内核模块、kallsyms、iomem、内核配置；
+# /proc/partitions 与 diskstats 只保留可见挂载背后的设备。CPU / 内存 / uptime 保持真实（系统调用本来就能读到，伪造只会自相矛盾）
 mask_hardware_info = {privacy_mask_hardware_info}
 
 # 隐藏沙盒特征：不注入 SANDBOX_CLAUDE_* 环境变量，并将内部入口挂载到中性路径（/run/bin/...）
@@ -1477,6 +1714,7 @@ passthrough = {env_passthrough}
         tun_prefix_len = cfg.network.tun.prefix_len,
         tun_mtu = cfg.network.tun.mtu,
         fake_ip_cidr = toml_str(&cfg.network.tun.fake_ip_cidr),
+        tun_preflight = toml_str(&cfg.network.tun.preflight.to_string()),
         check_host = toml_str(&cfg.network.tun.check_host),
         check_port = cfg.network.tun.check_port,
         check_timeout_sec = cfg.network.tun.check_timeout_sec,
@@ -1506,6 +1744,19 @@ passthrough = {env_passthrough}
         sandbox_shell = toml_str(&cfg.sandbox.shell),
         sandbox_locale_line = sandbox_locale_line,
         sandbox_timezone_line = sandbox_timezone_line,
+        ui_enabled = cfg.ui.enabled,
+        ui_width = cfg.ui.width,
+        ui_height = cfg.ui.height,
+        ui_shm_size_mb = cfg.ui.shm_size_mb,
+        ui_window_manager = toml_str(&cfg.ui.window_manager),
+        ui_dbus = cfg.ui.dbus,
+        ui_software_gl = cfg.ui.software_gl,
+        ui_auto_register_mcp = cfg.ui.auto_register_mcp,
+        ui_inject_system_prompt = cfg.ui.inject_system_prompt,
+        ui_draw_cursor = cfg.ui.draw_cursor,
+        pf_enabled = cfg.network.port_forward.enabled,
+        pf_ports = toml_str_array(&cfg.network.port_forward.ports),
+        pf_bind = toml_str(&cfg.network.port_forward.bind),
         privacy_enabled = cfg.privacy.enabled,
         privacy_mask_os_identity = cfg.privacy.mask_os_identity,
         privacy_mask_hardware_info = cfg.privacy.mask_hardware_info,
@@ -1536,6 +1787,30 @@ passthrough = {env_passthrough}
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn port_forward_is_available_but_empty_by_default_and_round_trips() {
+        let cfg = super::Config::default();
+        assert!(cfg.network.port_forward.enabled, "forwarding capability is on by default");
+        assert!(cfg.network.port_forward.ports.is_empty(), "but nothing is forwarded by default");
+        assert_eq!(cfg.network.port_forward.bind, "127.0.0.1");
+
+        let mut cfg = cfg;
+        cfg.network.port_forward.ports = vec!["3000".into(), "8080:5173".into()];
+        let parsed: super::Config =
+            toml::from_str(&super::render_annotated_config(&cfg)).unwrap();
+        assert!(parsed.network.port_forward.enabled);
+        assert_eq!(parsed.network.port_forward.ports, cfg.network.port_forward.ports);
+
+        // Only `enabled` changes the shared daemon; ports / bind are per-session host listeners.
+        let base = crate::daemon::network_config_fingerprint(&cfg);
+        let mut other = cfg.clone();
+        other.network.port_forward.ports = vec!["9999".into()];
+        other.network.port_forward.bind = "0.0.0.0".into();
+        assert_eq!(crate::daemon::network_config_fingerprint(&other), base);
+        other.network.port_forward.enabled = false;
+        assert_ne!(crate::daemon::network_config_fingerprint(&other), base);
+    }
+
     use super::*;
 
     #[test]
@@ -1840,5 +2115,46 @@ mod tests {
         cfg.network.sidecar.enabled = true;
         cfg.network.sidecar.config = "/tmp/sing-box.json".into();
         assert!(cfg.network.validate_tun_configured().is_ok());
+    }
+
+    #[test]
+    fn ui_config_roundtrip_and_validation() {
+        let mut cfg = Config::default();
+        assert!(!cfg.ui.enabled);
+        assert_eq!(cfg.ui.width, 1280);
+        assert_eq!(cfg.ui.height, 800);
+        assert_eq!(cfg.ui.shm_size_mb, 256);
+        assert!(cfg.ui.auto_register_mcp);
+        assert!(cfg.ui.validate().is_ok());
+
+        cfg.ui.enabled = true;
+        cfg.ui.width = 1440;
+        cfg.ui.height = 900;
+        cfg.ui.shm_size_mb = 512;
+        cfg.ui.window_manager = "fluxbox".to_string();
+        cfg.ui.draw_cursor = false;
+
+        let annotated = render_annotated_config(&cfg);
+        assert!(annotated.contains("[ui]"));
+        let parsed: Config =
+            toml::from_str(&annotated).expect("annotated config with [ui] must parse");
+        assert!(parsed.ui.enabled);
+        assert_eq!(parsed.ui.width, 1440);
+        assert_eq!(parsed.ui.height, 900);
+        assert_eq!(parsed.ui.shm_size_mb, 512);
+        assert_eq!(parsed.ui.window_manager, "fluxbox");
+        assert!(!parsed.ui.draw_cursor);
+
+        let mut bad = Config::default();
+        bad.ui.width = 100;
+        assert!(bad.ui.validate().is_err());
+
+        bad = Config::default();
+        bad.ui.height = 9999;
+        assert!(bad.ui.validate().is_err());
+
+        bad = Config::default();
+        bad.ui.shm_size_mb = 8192;
+        assert!(bad.ui.validate().is_err());
     }
 }
