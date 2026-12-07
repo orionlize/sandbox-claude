@@ -5,21 +5,24 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 
-/// Builds a standards-compliant TLS 1.2 ClientHello with SNI (`server_name`) for `host`.
+/// Builds a standards-compliant TLS 1.2 + 1.3 ClientHello with SNI (`server_name`) for `host`.
 /// Used for lightweight zero-dependency end-to-end TLS reachability verification (e.g. `claude.ai:443`).
 pub fn build_tls_client_hello(host: &str) -> Vec<u8> {
     let mut exts = Vec::new();
+    let bare_host = crate::upstream::strip_ipv6_brackets(host);
 
-    // 1. Extension 0x0000: server_name (SNI)
-    let host_bytes = host.as_bytes();
-    let sni_list_len = 1 + 2 + host_bytes.len();
-    let sni_ext_len = 2 + sni_list_len;
-    exts.extend_from_slice(&0x0000u16.to_be_bytes());
-    exts.extend_from_slice(&(sni_ext_len as u16).to_be_bytes());
-    exts.extend_from_slice(&(sni_list_len as u16).to_be_bytes());
-    exts.push(0x00); // host_name type
-    exts.extend_from_slice(&(host_bytes.len() as u16).to_be_bytes());
-    exts.extend_from_slice(host_bytes);
+    // 1. Extension 0x0000: server_name (SNI) — omitted for IP literals per RFC 6066 §3.
+    if !bare_host.is_empty() && bare_host.parse::<std::net::IpAddr>().is_err() {
+        let host_bytes = bare_host.as_bytes();
+        let sni_list_len = 1 + 2 + host_bytes.len();
+        let sni_ext_len = 2 + sni_list_len;
+        exts.extend_from_slice(&0x0000u16.to_be_bytes());
+        exts.extend_from_slice(&(sni_ext_len as u16).to_be_bytes());
+        exts.extend_from_slice(&(sni_list_len as u16).to_be_bytes());
+        exts.push(0x00); // host_name type
+        exts.extend_from_slice(&(host_bytes.len() as u16).to_be_bytes());
+        exts.extend_from_slice(host_bytes);
+    }
 
     // 2. Extension 0x000a: supported_groups (x25519, secp256r1, secp384r1)
     exts.extend_from_slice(&[
@@ -53,7 +56,18 @@ pub fn build_tls_client_hello(host: &str) -> Vec<u8> {
     // 6. Extension 0xff01: renegotiation_info (empty)
     exts.extend_from_slice(&[0xff, 0x01, 0x00, 0x01, 0x00]);
 
+    // 7. Extension 0x002b: supported_versions (TLS 1.3 + TLS 1.2)
+    exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03]);
+
+    // 8. Extension 0x0033: key_share (one x25519 share so TLS 1.3-only servers reply ServerHello)
+    let x25519_key: [u8; 32] = rand::random();
+    exts.extend_from_slice(&[0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00, 0x20]);
+    exts.extend_from_slice(&x25519_key);
+
     let cipher_suites: &[u16] = &[
+        0x1301, // TLS_AES_128_GCM_SHA256 (TLS 1.3)
+        0x1302, // TLS_AES_256_GCM_SHA384 (TLS 1.3)
+        0x1303, // TLS_CHACHA20_POLY1305_SHA256 (TLS 1.3)
         0xc02b, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
         0xc02f, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
         0xc02c, // TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
@@ -137,6 +151,81 @@ where
             host,
             hs_hdr[0]
         );
+    }
+    Ok(())
+}
+
+/// Fast local liveness check for the Linux host Gate Unix socket (SOCKS5 greeting only, <1 ms).
+#[cfg(target_os = "linux")]
+pub async fn probe_unix_gate_alive(gate_sock: &Path, timeout: Duration) -> Result<()> {
+    let mut unix = tokio::time::timeout(timeout, UnixStream::connect(gate_sock))
+        .await
+        .context("timed out connecting to Gate Unix socket")?
+        .with_context(|| format!("failed to connect to Gate Unix socket {}", gate_sock.display()))?;
+
+    tokio::time::timeout(timeout, unix.write_all(&[0x05, 0x01, 0x00]))
+        .await
+        .context("Gate SOCKS5 greeting write timed out")??;
+    let mut greet = [0u8; 2];
+    tokio::time::timeout(timeout, unix.read_exact(&mut greet))
+        .await
+        .context("Gate SOCKS5 greeting timed out")??;
+    if greet != [0x05, 0x00] {
+        bail!("Gate SOCKS5 greeting rejected: {:02x?}", greet);
+    }
+    Ok(())
+}
+
+/// Fast local liveness check for the macOS Gate TCP proxy (SOCKS5 greeting + auth only, <1 ms).
+#[allow(dead_code)]
+pub async fn probe_tcp_gate_alive(
+    port_gate: u16,
+    proxy_token: Option<&str>,
+    timeout: Duration,
+) -> Result<()> {
+    let mut tcp = tokio::time::timeout(timeout, TcpStream::connect(("127.0.0.1", port_gate)))
+        .await
+        .context("timed out connecting to local Gate TCP proxy")?
+        .context("failed to connect to local Gate TCP proxy")?;
+
+    if let Some(tok) = proxy_token {
+        tokio::time::timeout(timeout, tcp.write_all(&[0x05, 0x01, 0x02]))
+            .await
+            .context("Gate SOCKS5 auth greeting write timed out")??;
+        let mut greet = [0u8; 2];
+        tokio::time::timeout(timeout, tcp.read_exact(&mut greet))
+            .await
+            .context("Gate SOCKS5 auth greeting timed out")??;
+        if greet != [0x05, 0x02] {
+            bail!("Gate SOCKS5 auth method rejected: {:02x?}", greet);
+        }
+        let mut auth = Vec::with_capacity(3 + 4 + tok.len());
+        auth.push(0x01);
+        auth.push(4);
+        auth.extend_from_slice(b"gate");
+        auth.push(tok.len() as u8);
+        auth.extend_from_slice(tok.as_bytes());
+        tokio::time::timeout(timeout, tcp.write_all(&auth))
+            .await
+            .context("Gate SOCKS5 auth write timed out")??;
+        let mut aresp = [0u8; 2];
+        tokio::time::timeout(timeout, tcp.read_exact(&mut aresp))
+            .await
+            .context("Gate SOCKS5 auth response timed out")??;
+        if aresp != [0x01, 0x00] {
+            bail!("Gate SOCKS5 authentication failed");
+        }
+    } else {
+        tokio::time::timeout(timeout, tcp.write_all(&[0x05, 0x01, 0x00]))
+            .await
+            .context("Gate SOCKS5 greeting write timed out")??;
+        let mut greet = [0u8; 2];
+        tokio::time::timeout(timeout, tcp.read_exact(&mut greet))
+            .await
+            .context("Gate SOCKS5 greeting timed out")??;
+        if greet != [0x05, 0x00] {
+            bail!("Gate SOCKS5 greeting rejected");
+        }
     }
     Ok(())
 }
@@ -410,6 +499,37 @@ pub fn enter_shared_tun_ns_for_probe(holder_pid: u32) -> Result<()> {
     Ok(())
 }
 
+/// Synchronous local-only TUN liveness probe inside the shared `tun0` netns (no Tokio runtime):
+/// verifies `tun0` routing + `smoltcp` + Fake-DNS responder by sending a single UDP DNS A query
+/// to `tun_gw:53` and validating the Fake-IP reply (~1 ms).
+#[cfg(target_os = "linux")]
+pub fn run_in_tun_netns_local_probe(tun_gw: &str, host: &str, timeout_sec: u64) -> Result<()> {
+    let timeout = Duration::from_secs(timeout_sec.max(2));
+    let gw_ip: Ipv4Addr = tun_gw
+        .parse()
+        .with_context(|| format!("invalid tun gateway IP `{}`", tun_gw))?;
+
+    let udp = std::net::UdpSocket::bind("0.0.0.0:0")
+        .context("failed to bind UDP socket inside tun0 netns")?;
+    udp.set_write_timeout(Some(timeout))
+        .context("failed to set UDP write timeout inside tun0 netns")?;
+    udp.set_read_timeout(Some(timeout))
+        .context("failed to set UDP read timeout inside tun0 netns")?;
+
+    let tx_id: u16 = rand::random();
+    let query = build_dns_a_query(host, tx_id)?;
+    udp.send_to(&query, (gw_ip, 53))
+        .context("failed to send Fake-DNS query over tun0")?;
+
+    let mut dns_buf = [0u8; 512];
+    let (n, _) = udp
+        .recv_from(&mut dns_buf)
+        .context("timed out or failed receiving Fake-DNS response over tun0")?;
+    let _fake_ip = parse_dns_a_response(&dns_buf[..n], tx_id)
+        .context("Fake-DNS returned invalid A record")?;
+    Ok(())
+}
+
 /// Runs inside the shared `tun0` netns: sends UDP DNS A query to `tun_gw:53` (Fake-DNS),
 /// opens TCP to `<fake_ip>:port` through `tun0`, and verifies TLS ServerHello from `host`.
 #[cfg(target_os = "linux")]
@@ -477,29 +597,56 @@ pub async fn probe_shared_tun_subprocess(
     port: u16,
     timeout_sec: u64,
 ) -> Result<()> {
+    run_shared_tun_probe_subprocess(holder_pid, tun_gw, host, port, timeout_sec, false).await
+}
+
+/// Fast local-only variant of [`probe_shared_tun_subprocess`]: verifies `setns` into the shared
+/// `tun0` netns and Fake-DNS packet forwarding through `tun0` / `smoltcp` (~2–3 ms), without
+/// performing a remote TLS handshake.
+#[cfg(target_os = "linux")]
+pub async fn probe_shared_tun_local_subprocess(
+    holder_pid: u32,
+    tun_gw: &str,
+    host: &str,
+    timeout_sec: u64,
+) -> Result<()> {
+    run_shared_tun_probe_subprocess(holder_pid, tun_gw, host, 443, timeout_sec, true).await
+}
+
+#[cfg(target_os = "linux")]
+async fn run_shared_tun_probe_subprocess(
+    holder_pid: u32,
+    tun_gw: &str,
+    host: &str,
+    port: u16,
+    timeout_sec: u64,
+    local_only: bool,
+) -> Result<()> {
     let self_exe = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .context("failed to resolve sandbox-claude binary path")?;
 
-    let output = tokio::time::timeout(
-        Duration::from_secs(timeout_sec.max(2) + 3),
-        tokio::process::Command::new(&self_exe)
-            .arg("__tun-probe")
-            .arg("--holder-pid")
-            .arg(holder_pid.to_string())
-            .arg("--tun-gw")
-            .arg(tun_gw)
-            .arg("--host")
-            .arg(host)
-            .arg("--port")
-            .arg(port.to_string())
-            .arg("--timeout-sec")
-            .arg(timeout_sec.to_string())
-            .output(),
-    )
-    .await
-    .context("TUN connectivity preflight check timed out")?
-    .context("failed to spawn __tun-probe")?;
+    let mut cmd = tokio::process::Command::new(&self_exe);
+    cmd.arg("__tun-probe")
+        .arg("--holder-pid")
+        .arg(holder_pid.to_string())
+        .arg("--tun-gw")
+        .arg(tun_gw)
+        .arg("--host")
+        .arg(host)
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--timeout-sec")
+        .arg(timeout_sec.to_string())
+        .kill_on_drop(true);
+    if local_only {
+        cmd.arg("--local-only");
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_sec.max(2) + 3), cmd.output())
+        .await
+        .context("TUN connectivity preflight check timed out")?
+        .context("failed to spawn __tun-probe")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
@@ -508,6 +655,9 @@ pub async fn probe_shared_tun_subprocess(
         } else {
             stderr
         };
+        if local_only {
+            bail!("local TUN liveness check failed: {}", detail);
+        }
         bail!(
             "TUN connectivity check to {}:{} failed: {}",
             host,
@@ -549,5 +699,35 @@ mod tests {
 
         let ip = parse_dns_a_response(&resp, 0x4242).unwrap();
         assert_eq!(ip, Ipv4Addr::new(198, 18, 0, 7));
+    }
+
+    #[tokio::test]
+    async fn probe_tcp_gate_alive_verifies_socks5_greeting_and_auth() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut greet = [0u8; 3];
+            sock.read_exact(&mut greet).await.unwrap();
+            assert_eq!(greet, [0x05, 0x01, 0x02]);
+            sock.write_all(&[0x05, 0x02]).await.unwrap();
+            let mut hdr = [0u8; 2];
+            sock.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(hdr, [0x01, 0x04]);
+            let mut u = [0u8; 4];
+            sock.read_exact(&mut u).await.unwrap();
+            assert_eq!(&u, b"gate");
+            let mut plen = [0u8; 1];
+            sock.read_exact(&mut plen).await.unwrap();
+            let mut pw = vec![0u8; plen[0] as usize];
+            sock.read_exact(&mut pw).await.unwrap();
+            assert_eq!(&pw, b"secret");
+            sock.write_all(&[0x01, 0x00]).await.unwrap();
+        });
+
+        probe_tcp_gate_alive(port, Some("secret"), Duration::from_secs(2))
+            .await
+            .unwrap();
+        server.await.unwrap();
     }
 }

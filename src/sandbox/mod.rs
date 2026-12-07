@@ -87,6 +87,43 @@ const SENSITIVE_HOME_DIRS: &[&str] = &[
     ".local/share/keyrings",
 ];
 
+/// Walks `dir` (without following symlinks, bounded by depth and entry count) looking for any
+/// Unix socket. A socket inside a subdirectory stays just as connectable through a read-only bind
+/// mount as a top-level one.
+fn find_unix_socket_recursive(dir: &Path) -> Option<PathBuf> {
+    use std::collections::VecDeque;
+    use std::os::unix::fs::FileTypeExt;
+
+    const MAX_DEPTH: usize = 4;
+    const MAX_ENTRIES: usize = 4096;
+
+    let mut queue = VecDeque::new();
+    queue.push_back((dir.to_path_buf(), 0usize));
+    let mut visited = 0usize;
+
+    while let Some((cur, depth)) = queue.pop_front() {
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return None;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_socket() {
+                return Some(entry.path());
+            }
+            if ft.is_dir() && depth < MAX_DEPTH {
+                queue.push_back((entry.path(), depth + 1));
+            }
+        }
+    }
+    None
+}
+
 /// Why a toolchain / host `PATH` directory must not be mounted automatically, if so.
 ///
 /// These mounts happen without the user asking for them, so instead of a warning (as for
@@ -96,41 +133,39 @@ const SENSITIVE_HOME_DIRS: &[&str] = &[
 /// root or another sensitive location, the user runtime directory, and any directory holding a
 /// Unix socket — a socket stays connectable through a read-only bind mount (session bus,
 /// ssh-agent, gpg-agent, …), which would be a way out of the sandbox.
-fn auto_mount_refusal(dir: &Path, host_home: &Path, data_root: &Path) -> Option<String> {
+pub(crate) fn auto_mount_refusal(dir: &Path, host_home: &Path, data_root: &Path) -> Option<String> {
     let canon_of = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let dir = canon_of(dir);
     let home = canon_of(host_home);
     if home.starts_with(&dir) {
         return Some("it is the host home directory or contains it".into());
     }
-    if canon_of(data_root).starts_with(&dir) {
+    let data = canon_of(data_root);
+    if data.starts_with(&dir) || dir.starts_with(&data) {
         return Some(
-            "it contains sandbox-claude's data root (isolated Claude accounts, proxy state)".into(),
+            "it overlaps sandbox-claude's data root (isolated Claude accounts, proxy state)".into(),
         );
     }
-    if let Some(rel) = SENSITIVE_HOME_DIRS
-        .iter()
-        .find(|rel| home.join(rel).starts_with(&dir))
-    {
-        return Some(format!("it contains `~/{rel}`"));
+    if let Some(rel) = SENSITIVE_HOME_DIRS.iter().find(|rel| {
+        let sens = canon_of(&home.join(rel));
+        sens.starts_with(&dir) || dir.starts_with(&sens)
+    }) {
+        return Some(format!("it overlaps `~/{rel}`"));
     }
     if dir.starts_with("/run/user") && dir.components().count() <= 4 {
         return Some(
             "it is the user runtime directory (session bus, agent and display sockets)".into(),
         );
     }
-    if let Ok(entries) = fs::read_dir(&dir) {
-        use std::os::unix::fs::FileTypeExt;
-        if let Some(socket) = entries
-            .flatten()
-            .take(4096)
-            .find(|e| e.file_type().is_ok_and(|t| t.is_socket()))
-        {
-            return Some(format!(
-                "it contains the Unix socket `{}`, which stays connectable through a read-only mount",
-                socket.file_name().to_string_lossy()
-            ));
-        }
+    if let Some(socket) = find_unix_socket_recursive(&dir) {
+        let shown = socket
+            .strip_prefix(&dir)
+            .unwrap_or(&socket)
+            .display()
+            .to_string();
+        return Some(format!(
+            "it contains the Unix socket `{shown}`, which stays connectable through a read-only mount"
+        ));
     }
     None
 }
@@ -146,7 +181,7 @@ fn push_unique(entries: &mut Vec<String>, path: PathBuf) {
 const PATH_LINK_FARM_ROOT: &str = "/var/local/toolchains/links";
 /// Upper bound on repaired symlinks per launch, so a huge bin directory cannot balloon the
 /// `bwrap` argument list.
-const MAX_PATH_LINK_FIXES: usize = 256;
+const MAX_PATH_LINK_FIXES: usize = 512;
 
 /// Symlinks of a mounted `PATH` directory that would dangle inside the sandbox (their target is
 /// under the host home, which the guest only sees as a tmpfs, or at a remapped location), re-made
@@ -167,6 +202,30 @@ pub enum LinkFix {
     Symlink(PathBuf),
     /// The target is an executable file no mount exposes: bind just that file read-only.
     BindFile(PathBuf),
+}
+
+/// True when `path` (or its canonical target) is `sandbox-claude` itself (e.g. `~/.local/bin/sc`
+/// or `~/.local/bin/sandbox-claude`), which must not be exposed when `hide_sandbox_markers` is on.
+fn is_sandbox_marker_path(path: &Path, self_exe: Option<&Path>) -> bool {
+    let file_name_is_marker = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "sandbox-claude")
+    };
+    if file_name_is_marker(path) {
+        return true;
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        if file_name_is_marker(&canon) {
+            return true;
+        }
+        if let Some(exe) = self_exe {
+            if canon == exe {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Why the host file behind a broken `PATH` symlink must not be bound into the sandbox, if so.
@@ -255,6 +314,26 @@ impl SandboxSpec {
             sync_sandbox_home_guest_home(&paths.sandbox_home, &config, &profile);
             Some(profile)
         } else {
+            // If privacy was toggled off on Linux, guest `$HOME` reverts to `/home/sandbox`;
+            // still migrate stale `/home/<virtual_user>` symlinks/configs so nothing dangles.
+            #[cfg(target_os = "linux")]
+            {
+                let target = linux::DEFAULT_GUEST_SANDBOX_HOME;
+                if guest_home_migration::applied_guest_home(&paths.sandbox_home)
+                    .as_deref()
+                    .is_some_and(|prev| prev != target)
+                {
+                    if let Ok(sync) = guest_home_migration::sync_guest_home_references(
+                        &paths.sandbox_home,
+                        target,
+                        None,
+                    ) {
+                        if let Some(summary) = sync.summary() {
+                            eprintln!("[sandbox-claude] note: {summary}");
+                        }
+                    }
+                }
+            }
             None
         };
 
@@ -445,9 +524,10 @@ impl SandboxSpec {
                 continue;
             }
 
-            // 1. Already exposed by a toolchain mount: reuse its guest path (longest match wins).
+            // 1. Already exposed by a toolchain or earlier PATH mount: reuse its guest path (longest match wins).
             if let Some(mount) = resolved_toolchains
                 .iter()
+                .chain(plan.mounts.iter())
                 .filter(|m| canon.starts_with(&m.host_path))
                 .max_by_key(|m| m.host_path.components().count())
             {
@@ -524,6 +604,149 @@ impl SandboxSpec {
         plan
     }
 
+    /// Replaces remapped host `PATH` directories (such as `~/.local/bin`) that contain raw
+    /// symlinks pointing into the host home or `sandbox-claude` binaries with clean read-only
+    /// materialized directories at the exact same guest path.
+    ///
+    /// Without this, `plan_path_link_farms` fixes command lookup via a preceding directory while
+    /// the raw host directory stays mounted behind it — leaving `readlink /var/local/toolchains/local/bin/*`
+    /// exposing `/home/<real_user>/...` targets and the host's `sandbox-claude` / `sc` binary.
+    ///
+    /// Materialized mounts are removed from `mounts` and returned as [`PathLinkFarm`] directories
+    /// created directly at each mount's `guest_path`. Huge directories (> [`MAX_PATH_LINK_FIXES`])
+    /// and toolchain trees with `env_hint` stay raw mounts and fall back to [`Self::plan_path_link_farms`].
+    pub fn materialize_sanitized_path_mounts(
+        &self,
+        mounts: &mut Vec<ResolvedToolchainMount>,
+        path_entries: &[String],
+        visible_roots: &[&str],
+        self_exe: Option<&Path>,
+    ) -> Vec<PathLinkFarm> {
+        let privacy = &self.config.privacy;
+        let hide_markers = privacy.enabled && privacy.hide_sandbox_markers;
+        let hide_host_links = privacy.enabled && privacy.virtual_workspace;
+        if !(hide_markers || hide_host_links) {
+            return Vec::new();
+        }
+
+        let self_exe_canon = self_exe.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        let snapshot = mounts.clone();
+        let host_home = &self.host_home;
+        let hidden = |p: &Path| p.starts_with(host_home) || p.starts_with("/run/user");
+        let guest_of = |canon: &Path| -> Option<PathBuf> {
+            if let Some(m) = snapshot
+                .iter()
+                .filter(|m| canon.starts_with(&m.host_path))
+                .max_by_key(|m| m.host_path.components().count())
+            {
+                return Some(match canon.strip_prefix(&m.host_path) {
+                    Ok(rel) if !rel.as_os_str().is_empty() => m.guest_path.join(rel),
+                    _ => m.guest_path.clone(),
+                });
+            }
+            (!hidden(canon) && visible_roots.iter().any(|r| canon.starts_with(r)))
+                .then(|| canon.to_path_buf())
+        };
+
+        let mut materialized = Vec::new();
+        let mut materialized_indices = Vec::new();
+
+        for (idx, mount) in snapshot.iter().enumerate() {
+            if mount.env_hint.is_some()
+                || !mount.guest_path.starts_with("/var/local/toolchains")
+            {
+                continue;
+            }
+            let guest_str = mount.guest_path.to_string_lossy();
+            if !path_entries.iter().any(|e| e == guest_str.as_ref()) {
+                continue;
+            }
+            // Don't replace a mount that another mount nests under.
+            if snapshot.iter().enumerate().any(|(j, other)| {
+                j != idx && other.guest_path.starts_with(&mount.guest_path)
+            }) {
+                continue;
+            }
+            let Ok(read) = fs::read_dir(&mount.host_path) else {
+                continue;
+            };
+            let mut dirents: Vec<_> = read
+                .flatten()
+                .take(MAX_PATH_LINK_FIXES + 1)
+                .collect();
+            if dirents.len() > MAX_PATH_LINK_FIXES {
+                continue;
+            }
+            dirents.sort_by_key(|e| e.file_name());
+
+            let needs_sanitize = dirents.iter().any(|d| {
+                let p = d.path();
+                let is_marker = hide_markers
+                    && is_sandbox_marker_path(&p, self_exe_canon.as_deref());
+                let leaks_host_link = hide_host_links
+                    && d.file_type().is_ok_and(|t| t.is_symlink())
+                    && fs::read_link(&p).is_ok_and(|raw| hidden(&raw));
+                is_marker || leaks_host_link
+            });
+            if !needs_sanitize {
+                continue;
+            }
+
+            let mut links = Vec::new();
+            for dirent in dirents {
+                let Some(name) = dirent.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                let entry_path = dirent.path();
+                if hide_markers && is_sandbox_marker_path(&entry_path, self_exe_canon.as_deref()) {
+                    continue;
+                }
+                let Ok(ft) = dirent.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    let (Ok(raw), Ok(canon)) = (fs::read_link(&entry_path), fs::canonicalize(&entry_path)) else {
+                        // Dangling symlink: omit so raw host paths never leak into the guest.
+                        continue;
+                    };
+                    if hide_markers && is_sandbox_marker_path(&canon, self_exe_canon.as_deref()) {
+                        continue;
+                    }
+                    if raw.is_relative() && canon.starts_with(&mount.host_path) {
+                        links.push((name, LinkFix::Symlink(raw)));
+                    } else if !raw.is_relative()
+                        && !hidden(&raw)
+                        && guest_of(&canon).as_deref() == Some(canon.as_path())
+                    {
+                        links.push((name, LinkFix::Symlink(raw)));
+                    } else if let Some(guest) = guest_of(&canon) {
+                        links.push((name, LinkFix::Symlink(guest)));
+                    } else if link_target_refusal(&canon, host_home, &self.paths.data_root).is_none()
+                    {
+                        links.push((name, LinkFix::BindFile(canon)));
+                    }
+                } else if ft.is_file() {
+                    links.push((name, LinkFix::BindFile(entry_path)));
+                } else if ft.is_dir()
+                    && auto_mount_refusal(&entry_path, host_home, &self.paths.data_root).is_none()
+                {
+                    links.push((name, LinkFix::BindFile(entry_path)));
+                }
+            }
+
+            materialized_indices.push(idx);
+            materialized.push(PathLinkFarm {
+                guest_dir: mount.guest_path.clone(),
+                links,
+            });
+        }
+
+        for idx in materialized_indices.into_iter().rev() {
+            mounts.remove(idx);
+        }
+        materialized
+    }
+
     /// Repairs symlinks in mounted `PATH` directories that would dangle inside the guest (see
     /// [`PathLinkFarm`]). Each affected entry of `path_entries` gets its farm directory inserted
     /// right before it, so command lookup order is unchanged; the farm only holds names that are
@@ -537,6 +760,15 @@ impl SandboxSpec {
         visible_roots: &[&str],
     ) -> Vec<PathLinkFarm> {
         let host_home = &self.host_home;
+        let hide_markers =
+            self.config.privacy.enabled && self.config.privacy.hide_sandbox_markers;
+        let self_exe_canon = if hide_markers {
+            std::env::current_exe()
+                .ok()
+                .map(|p| fs::canonicalize(&p).unwrap_or(p))
+        } else {
+            None
+        };
         let hidden = |p: &Path| p.starts_with(host_home) || p.starts_with("/run/user");
         // Guest path at which a canonical host path is reachable, if any.
         let guest_of = |canon: &Path| -> Option<PathBuf> {
@@ -592,6 +824,12 @@ impl SandboxSpec {
                 let (Ok(raw), Ok(canon)) = (fs::read_link(&link), fs::canonicalize(&link)) else {
                     continue; // dangling on the host as well: nothing to repair
                 };
+                if hide_markers
+                    && (is_sandbox_marker_path(&link, self_exe_canon.as_deref())
+                        || is_sandbox_marker_path(&canon, self_exe_canon.as_deref()))
+                {
+                    continue;
+                }
                 // Already resolves inside the guest: a relative link staying inside its mount,
                 // or an absolute link whose target is visible at the very same path.
                 let works = if raw.is_relative() {
@@ -1085,7 +1323,7 @@ fn expand_env_vars(raw: &str) -> Result<String> {
             let end = after
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .unwrap_or(after.len());
-            (&after[..end], end + 1)
+            (&after[..end], end)
         };
         if name.is_empty() {
             bail!("empty environment variable reference in path `{}`", raw);
@@ -1183,8 +1421,9 @@ const PROTECTED_GUEST_PATHS: &[&str] = &[
 ];
 
 fn protected_guest_path_reason(guest: &Path, guest_home: &Path) -> Option<&'static str> {
-    let s = guest.to_string_lossy();
-    if PROTECTED_GUEST_PATHS.iter().any(|p| *p == s) {
+    // Compare as normalized `Path` values so trailing/duplicate slashes (e.g. `/etc/`, `/usr//`)
+    // cannot bypass the protected-path check.
+    if PROTECTED_GUEST_PATHS.iter().any(|p| Path::new(p) == guest) {
         return Some("it is required by the sandbox runtime");
     }
     if guest == guest_home {
@@ -1260,6 +1499,9 @@ pub(crate) fn warn_on_same_path_mounts(spec: &SandboxSpec, remap_paths: bool) {
             );
         }
     }
+    // Linux's `append_claude_target_mounts` remaps host-home `extra_ro_dirs` under
+    // `/var/local/toolchains/claude-pkg-*`, so only warn on platforms that bind them in place.
+    #[cfg(not(target_os = "linux"))]
     if let SandboxTarget::Claude { resolved, .. } = &spec.target {
         for dir in &resolved.extra_ro_dirs {
             if remap_paths && under_home(dir) {
@@ -1348,6 +1590,107 @@ pub fn reject_shadowed_guest_path(
         );
     }
     Ok(())
+}
+
+pub fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    if let Some(code) = status.code() {
+        code
+    } else if let Some(sig) = status.signal() {
+        128 + sig
+    } else {
+        1
+    }
+}
+
+/// Waits for a sandbox child process while handling host signals cleanly:
+/// - `SIGINT` is absorbed in the wrapper (the terminal foreground process group already delivers
+///   `SIGINT` to the sandboxed shell / `claude`, and using a Tokio handler ensures children inherit
+///   `SIG_DFL` across `exec`), preventing Ctrl-C from killing `sc` and triggering
+///   `bwrap --die-with-parent` or skipping post-session Git audit / auth reconciliation.
+/// - `SIGTERM` and `SIGHUP` are forwarded to the child so it can exit gracefully before our
+///   post-session cleanup runs.
+pub async fn wait_child_forwarding_signals(child: &mut tokio::process::Child) -> Result<i32> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sighup = signal(SignalKind::hangup())?;
+
+    let mut forwarded_term = false;
+    loop {
+        tokio::select! {
+            status = child.wait() => {
+                return Ok(exit_code_from_status(status?));
+            }
+            _ = sigint.recv() => {
+                // Interactive TTY delivers SIGINT to the foreground process group directly.
+                // Keep waiting so `sc shell` Ctrl-C works and post-session hooks always run.
+            }
+            _ = sigterm.recv() => {
+                if !forwarded_term {
+                    forwarded_term = true;
+                    if let Some(pid) = child.id() {
+                        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM); }
+                    }
+                    if let Ok(status) = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await {
+                        return Ok(exit_code_from_status(status?));
+                    }
+                    let _ = child.start_kill();
+                }
+            }
+            _ = sighup.recv() => {
+                if !forwarded_term {
+                    forwarded_term = true;
+                    if let Some(pid) = child.id() {
+                        unsafe { libc::kill(pid as libc::pid_t, libc::SIGHUP); }
+                    }
+                    if let Ok(status) = tokio::time::timeout(std::time::Duration::from_secs(3), child.wait()).await {
+                        return Ok(exit_code_from_status(status?));
+                    }
+                    let _ = child.start_kill();
+                }
+            }
+        }
+    }
+}
+
+pub async fn run_sandbox(spec: &SandboxSpec) -> Result<i32> {
+    // Snapshot the workspace's Git metadata before launch (creating a missing `hooks` / `config`
+    // so it can be mounted read-only, refusing symlinked metadata) and audit what the sandbox left
+    // behind afterwards, on every backend: new repositories, gitlinks and redirect files cannot be
+    // pre-mounted without creating them on the host.
+    let guard = if spec.config.filesystem.protect_git_hooks {
+        Some(std::sync::Arc::new(workspace_guard::prepare(&spec.workspace)?))
+    } else {
+        None
+    };
+    let mut spec = spec.clone();
+    spec.workspace_guard = guard.clone();
+    let result = run_sandbox_backend(&spec).await;
+    if let Some(guard) = guard {
+        guard.audit_after_session();
+    }
+    result
+}
+
+async fn run_sandbox_backend(spec: &SandboxSpec) -> Result<i32> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::run_bwrap_sandbox(spec).await
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match spec.config.macos.backend {
+            MacOsBackend::Seatbelt => macos::run_seatbelt_sandbox(spec).await,
+            MacOsBackend::Microvm => macos_vm::run_macos_microvm_sandbox(spec).await,
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = spec;
+        anyhow::bail!("sandbox-claude sandbox only supports Linux and macOS");
+    }
 }
 
 #[cfg(test)]
@@ -1528,6 +1871,7 @@ mod tests {
             &[
                 entry("~/data", "", MountMode::Ro),
                 entry("${SC_TEST_MOUNT_DIR}/", "/mnt/cache", MountMode::Rw),
+                entry("$SC_TEST_MOUNT_DIR", "/mnt/unbraced", MountMode::Ro),
             ],
             &home,
             Path::new("/home/sandbox"),
@@ -1540,10 +1884,13 @@ mod tests {
         assert_eq!(mounts[0].guest_path, home.join("data"));
         assert_eq!(mounts[0].mode, MountMode::Ro);
 
-        // `$VAR` expands from the host environment and `guest` is used verbatim
+        // `$VAR` and `${VAR}` expand from the host environment without consuming trailing chars or panicking
         assert_eq!(mounts[1].host_path, root.join("envdir"));
         assert_eq!(mounts[1].guest_path, PathBuf::from("/mnt/cache"));
         assert_eq!(mounts[1].mode, MountMode::Rw);
+        assert_eq!(mounts[2].host_path, root.join("envdir"));
+        assert_eq!(mounts[2].guest_path, PathBuf::from("/mnt/unbraced"));
+        assert_eq!(mounts[2].mode, MountMode::Ro);
 
         unsafe { env::remove_var("SC_TEST_MOUNT_DIR") };
         let _ = fs::remove_dir_all(&root);
@@ -1599,14 +1946,18 @@ mod tests {
             );
         }
 
-        // Shadowing sandbox-critical guest paths must be refused
+        // Shadowing sandbox-critical guest paths must be refused (including trailing/duplicate slashes)
         for guest in [
             "/",
             "/usr",
+            "/usr/",
+            "/usr//",
             "/etc",
+            "/etc/",
             "/proc",
             "/run",
             "/run/bin/claude",
+            "/run//bin/claude",
             "~",
             "~/.claude",
         ] {
@@ -1894,8 +2245,11 @@ mod tests {
         fs::create_dir_all(home.join(".ssh")).unwrap();
         fs::create_dir_all(home.join("tools/bin")).unwrap();
         fs::create_dir_all(home.join("agent")).unwrap();
+        fs::create_dir_all(home.join("nested/sub")).unwrap();
         fs::create_dir_all(&data).unwrap();
         let _agent = std::os::unix::net::UnixListener::bind(home.join("agent/s.sock")).unwrap();
+        let _nested =
+            std::os::unix::net::UnixListener::bind(home.join("nested/sub/inner.sock")).unwrap();
         let host_home = fs::canonicalize(&home).unwrap();
         let data = fs::canonicalize(&data).unwrap();
 
@@ -1907,6 +2261,7 @@ mod tests {
             host_home.clone(),
             host_home.join(".local"),
             host_home.join("agent"),
+            host_home.join("nested"),
             host_home.join(".local/bin"),
             host_home.join("tools/bin"),
         ]
@@ -1946,48 +2301,116 @@ mod tests {
     }
 
     #[test]
+    fn sanitized_path_mounts_strip_host_symlinks_and_sandbox_markers() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tmp("sanitize-bin");
+        let home = root.join("home");
+        let data = home.join(".local/share/sandbox-claude");
+        for d in [".local/bin", ".local/share/claude/versions", ".cargo/bin", ".ssh"] {
+            fs::create_dir_all(home.join(d)).unwrap();
+        }
+        fs::create_dir_all(&data).unwrap();
+        let host_home = fs::canonicalize(&home).unwrap();
+        let exe = |p: PathBuf| {
+            fs::write(&p, "#!/bin/sh\n").unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let claude = exe(host_home.join(".local/share/claude/versions/2.1.0"));
+        let sc_bin = exe(host_home.join(".local/bin/sandbox-claude"));
+        let regular = exe(host_home.join(".local/bin/mytool"));
+        exe(host_home.join(".cargo/bin/matugen"));
+        let key = exe(host_home.join(".ssh/helper"));
+        let bin = host_home.join(".local/bin");
+        symlink(&claude, bin.join("claude")).unwrap();
+        symlink(&sc_bin, bin.join("sc")).unwrap();
+        symlink(host_home.join(".cargo/bin/matugen"), bin.join("matugen")).unwrap();
+        symlink("mytool", bin.join("mt")).unwrap();
+        symlink("/usr/bin/env", bin.join("sysenv")).unwrap();
+        symlink(&key, bin.join("secret")).unwrap();
+        symlink(host_home.join("gone"), bin.join("stale")).unwrap();
+
+        let mut spec = env_spec(None, None, true);
+        spec.host_home = host_home.clone();
+        spec.paths.data_root = data;
+        let mut mounts = vec![
+            ResolvedToolchainMount {
+                host_path: host_home.join(".cargo/bin"),
+                guest_path: PathBuf::from("/var/local/toolchains/cargo/bin"),
+                add_to_path: true,
+                env_hint: None,
+            },
+            ResolvedToolchainMount {
+                host_path: bin.clone(),
+                guest_path: PathBuf::from("/var/local/toolchains/local/bin"),
+                add_to_path: false,
+                env_hint: None,
+            },
+        ];
+        let entries = vec![
+            "/var/local/toolchains/cargo/bin".to_string(),
+            "/var/local/toolchains/local/bin".to_string(),
+            "/usr/bin".to_string(),
+        ];
+
+        let materialized = spec.materialize_sanitized_path_mounts(
+            &mut mounts,
+            &entries,
+            &["/usr", "/bin"],
+            Some(&sc_bin),
+        );
+        // `~/.local/bin` was replaced in place; `~/.cargo/bin` (clean) stayed a raw mount.
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(mounts[0].guest_path, PathBuf::from("/var/local/toolchains/cargo/bin"));
+        assert_eq!(materialized.len(), 1);
+        assert_eq!(
+            materialized[0].guest_dir,
+            PathBuf::from("/var/local/toolchains/local/bin")
+        );
+        assert_eq!(
+            materialized[0].links,
+            vec![
+                ("claude".to_string(), LinkFix::BindFile(claude)),
+                (
+                    "matugen".to_string(),
+                    LinkFix::Symlink(PathBuf::from("/var/local/toolchains/cargo/bin/matugen"))
+                ),
+                ("mt".to_string(), LinkFix::Symlink(PathBuf::from("mytool"))),
+                ("mytool".to_string(), LinkFix::BindFile(regular)),
+                (
+                    "sysenv".to_string(),
+                    LinkFix::Symlink(PathBuf::from("/usr/bin/env"))
+                ),
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn passwd_lookup_returns_an_absolute_login_shell() {
         if let Some(shell) = passwd_login_shell() {
             assert!(shell.starts_with('/'), "{shell}");
             assert!(!shell.ends_with("nologin"), "{shell}");
         }
     }
-}
 
-pub async fn run_sandbox(spec: &SandboxSpec) -> Result<i32> {
-    // Snapshot the workspace's Git metadata before launch (creating a missing `hooks` / `config`
-    // so it can be mounted read-only, refusing symlinked metadata) and audit what the sandbox left
-    // behind afterwards, on every backend: new repositories, gitlinks and redirect files cannot be
-    // pre-mounted without creating them on the host.
-    let guard = if spec.config.filesystem.protect_git_hooks {
-        Some(std::sync::Arc::new(workspace_guard::prepare(&spec.workspace)?))
-    } else {
-        None
-    };
-    let mut spec = spec.clone();
-    spec.workspace_guard = guard.clone();
-    let result = run_sandbox_backend(&spec).await;
-    if let Some(guard) = guard {
-        guard.audit_after_session();
-    }
-    result
-}
-
-async fn run_sandbox_backend(spec: &SandboxSpec) -> Result<i32> {
-    #[cfg(target_os = "linux")]
-    {
-        linux::run_bwrap_sandbox(spec).await
-    }
-    #[cfg(target_os = "macos")]
-    {
-        match spec.config.macos.backend {
-            MacOsBackend::Seatbelt => macos::run_seatbelt_sandbox(spec).await,
-            MacOsBackend::Microvm => macos_vm::run_macos_microvm_sandbox(spec).await,
+    #[test]
+    fn auto_mount_refusal_blocks_subdirectories_inside_sensitive_dirs_and_data_root() {
+        let root = std::env::temp_dir().join(format!("sc-automount-refuse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home/alice");
+        let data_root = home.join(".local/share/sandbox-claude");
+        let ssh_sub = home.join(".ssh/sub");
+        let claude_sub = home.join(".claude/local");
+        let data_sub = data_root.join("pools/other/home/.local/bin");
+        let safe_dir = home.join(".cargo/bin");
+        for d in [&ssh_sub, &claude_sub, &data_sub, &safe_dir] {
+            fs::create_dir_all(d).unwrap();
         }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        let _ = spec;
-        anyhow::bail!("sandbox-claude sandbox only supports Linux and macOS");
+        assert!(auto_mount_refusal(&ssh_sub, &home, &data_root).is_some());
+        assert!(auto_mount_refusal(&claude_sub, &home, &data_root).is_some());
+        assert!(auto_mount_refusal(&data_sub, &home, &data_root).is_some());
+        assert!(auto_mount_refusal(&safe_dir, &home, &data_root).is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -104,7 +104,17 @@ impl DeviceProfile {
         let suffix: u16 = rng.r#gen();
         let hostname = format!("{}-{:04x}", prefix, suffix);
 
-        let username = VIRTUAL_USERNAMES[rng.gen_range(0..VIRTUAL_USERNAMES.len())].to_string();
+        let host_user = std::env::var("USER").ok();
+        let candidates: Vec<&str> = VIRTUAL_USERNAMES
+            .iter()
+            .copied()
+            .filter(|u| host_user.as_deref() != Some(*u))
+            .collect();
+        let username = if candidates.is_empty() {
+            VIRTUAL_USERNAMES[rng.gen_range(0..VIRTUAL_USERNAMES.len())].to_string()
+        } else {
+            candidates[rng.gen_range(0..candidates.len())].to_string()
+        };
 
         let machine_id = random_hex_bytes(&mut rng, 16);
         let boot_id = random_uuid_v4(&mut rng);
@@ -332,8 +342,17 @@ pub struct RotationOutcome {
 pub fn rotate_profile(sandbox_home: &Path) -> Result<RotationOutcome> {
     let path = profile_path_for_sandbox_home(sandbox_home);
     // Read the previous profile first: it is the authoritative "old guest home" for the migration.
-    let previous_home = load_existing_profile(sandbox_home).map(|p| p.guest_home());
+    let previous = load_existing_profile(sandbox_home);
+    let previous_home = previous.as_ref().map(|p| p.guest_home());
     let mut profile = DeviceProfile::generate();
+    if let Some(prev) = &previous {
+        for _ in 0..8 {
+            if profile.username != prev.username {
+                break;
+            }
+            profile = DeviceProfile::generate();
+        }
+    }
     profile.boot_id_btime = host_boot_time();
     save_profile(&path, &profile)?;
     let guest_home_sync = sync_guest_home_references(
@@ -363,9 +382,19 @@ pub(crate) fn save_profile(path: &Path, profile: &DeviceProfile) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     let rendered = serde_json::to_string_pretty(profile)?;
-    fs::write(path, rendered)
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("failed to write device profile {}", path.display()))?;
+    f.write_all(rendered.as_bytes())
         .with_context(|| format!("failed to write device profile {}", path.display()))?;
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     Ok(())

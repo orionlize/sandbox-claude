@@ -8,10 +8,15 @@ use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::task::JoinHandle;
 use url::Url;
+
+const CLIENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_HTTP_HEADER_LINE_BYTES: usize = 8192;
+const MAX_HTTP_HEADERS: usize = 128;
 
 #[derive(Clone)]
 pub struct ProxyPolicy {
@@ -22,6 +27,8 @@ pub struct ProxyPolicy {
     /// Raw session token for RFC 1929 SOCKS5 username/password auth (`username = "gate"`).
     pub required_socks_password: Option<String>,
     pub egress_log_path: PathBuf,
+    /// Omit `X-Sandbox-Claude` headers and `sandbox-claude` wording from proxy error responses.
+    pub hide_sandbox_markers: bool,
 }
 
 /// Hot-swappable wrapper for `ProxyPolicy` so `sc net reload` updates mode/allowlist live.
@@ -269,7 +276,11 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut reader = BufReader::new(stream);
-    let peek = reader.fill_buf().await?;
+    let peek = match tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.fill_buf()).await {
+        Ok(Ok(buf)) => buf,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Ok(()),
+    };
     if peek.is_empty() {
         return Ok(());
     }
@@ -278,18 +289,41 @@ where
     }
 
     let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).await?;
+    let n = match tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.read_line(&mut request_line)).await {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => return Ok(()),
+    };
     if n == 0 {
+        return Ok(());
+    }
+    if request_line.len() > MAX_HTTP_HEADER_LINE_BYTES {
+        let mut client = reader.into_inner();
+        let _ = send_error(&mut client, "414 URI Too Long", "request line too long", None).await;
         return Ok(());
     }
 
     let mut headers = Vec::new();
     let mut proxy_auth_header: Option<String> = None;
     loop {
+        if headers.len() >= MAX_HTTP_HEADERS {
+            let mut client = reader.into_inner();
+            let _ = send_error(&mut client, "431 Request Header Fields Too Large", "too many headers", None).await;
+            return Ok(());
+        }
         let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
+        let read = match tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.read_line(&mut line)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => return Ok(()),
+        };
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        if line.len() > MAX_HTTP_HEADER_LINE_BYTES {
+            let mut client = reader.into_inner();
+            let _ = send_error(&mut client, "431 Request Header Fields Too Large", "header line too long", None).await;
+            return Ok(());
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("proxy-authorization") {
@@ -300,6 +334,8 @@ where
         headers.push(line);
     }
 
+    // Preserve any body / pipelined bytes already buffered in `BufReader`!
+    let buffered = reader.buffer().to_vec();
     let mut client = reader.into_inner();
 
     // 1. Optional session token check (used on macOS localhost TCP listener)
@@ -309,13 +345,12 @@ where
             .map(|h| h == expected)
             .unwrap_or(false);
         if !ok {
-            let _ = send_error(
-                &mut client,
-                "407 Proxy Authentication Required",
-                "missing or invalid sandbox-claude session token",
-                None,
-            )
-            .await;
+            let msg = if policy.hide_sandbox_markers {
+                "proxy authentication required"
+            } else {
+                "missing or invalid sandbox-claude session token"
+            };
+            let _ = send_error(&mut client, "407 Proxy Authentication Required", msg, None).await;
             return Ok(());
         }
     }
@@ -336,26 +371,28 @@ where
             .trip_reason()
             .unwrap_or_else(|| "emergency kill-switch engaged".into());
         policy.log_decision("KILLSWITCH", method, target, &reason);
-        let _ = send_error(
+        let _ = send_killswitch_error(
             &mut client,
-            "503 Service Unavailable",
+            &policy,
             &format!("sandbox-claude emergency kill-switch engaged: {}", reason),
-            Some("X-Sandbox-Claude: emergency-cutoff"),
         )
         .await;
         return Ok(());
     }
 
     if method.eq_ignore_ascii_case("CONNECT") {
-        handle_connect(client, target, dialer, policy, killswitch).await
+        handle_connect(client, buffered, target, dialer, policy, killswitch).await
     } else {
-        handle_plain_http(client, method, target, version, headers, dialer, policy, killswitch)
-            .await
+        handle_plain_http(
+            client, buffered, method, target, version, headers, dialer, policy, killswitch,
+        )
+        .await
     }
 }
 
 async fn handle_connect<S>(
     mut client: S,
+    buffered: Vec<u8>,
     target: &str,
     dialer: Arc<crate::upstream::UpstreamDialer>,
     policy: Arc<ProxyPolicy>,
@@ -382,11 +419,10 @@ where
     let Some((_conn_guard, mut kill_rx)) = killswitch.register_conn() else {
         killswitch.record_blocked();
         policy.log_decision("KILLSWITCH", "CONNECT", target, "tripped during registration");
-        let _ = send_error(
+        let _ = send_killswitch_error(
             &mut client,
-            "503 Service Unavailable",
+            &policy,
             "sandbox-claude sandbox network disconnected (kill-switch engaged)",
-            Some("X-Sandbox-Claude: emergency-cutoff"),
         )
         .await;
         return Ok(());
@@ -397,11 +433,10 @@ where
         _ = &mut kill_rx => {
             killswitch.record_blocked();
             policy.log_decision("KILLSWITCH", "CONNECT", target, "tripped during upstream dial");
-            let _ = send_error(
+            let _ = send_killswitch_error(
                 &mut client,
-                "503 Service Unavailable",
+                &policy,
                 "sandbox-claude sandbox network disconnected (kill-switch engaged)",
-                Some("X-Sandbox-Claude: emergency-cutoff"),
             )
             .await;
             return Ok(());
@@ -412,11 +447,10 @@ where
                     drop(s);
                     killswitch.record_blocked();
                     policy.log_decision("KILLSWITCH", "CONNECT", target, "tripped after upstream dial");
-                    let _ = send_error(
+                    let _ = send_killswitch_error(
                         &mut client,
-                        "503 Service Unavailable",
+                        &policy,
                         "sandbox-claude sandbox network disconnected (kill-switch engaged)",
-                        Some("X-Sandbox-Claude: emergency-cutoff"),
                     )
                     .await;
                     return Ok(());
@@ -445,6 +479,9 @@ where
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
+    if !buffered.is_empty() {
+        upstream.write_all(&buffered).await?;
+    }
 
     tokio::select! {
         biased;
@@ -462,6 +499,7 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn handle_plain_http<S>(
     mut client: S,
+    buffered: Vec<u8>,
     method: &str,
     target: &str,
     version: &str,
@@ -486,11 +524,47 @@ where
             return Ok(());
         }
     };
-    let Some(host) = parsed.host_str() else {
+    if !matches!(parsed.scheme(), "http" | "https") {
+        let _ = send_error(
+            &mut client,
+            "400 Bad Request",
+            "unsupported URL scheme for HTTP proxy request",
+            None,
+        )
+        .await;
+        return Ok(());
+    }
+    let Some(raw_host) = parsed.host_str() else {
         let _ = send_error(&mut client, "400 Bad Request", "missing host in URL", None).await;
         return Ok(());
     };
+    let host = crate::upstream::strip_ipv6_brackets(raw_host);
     let port = parsed.port_or_known_default().unwrap_or(80);
+
+    // Prevent plain-HTTP domain fronting (`GET http://allowed/ + Host: blocked`).
+    for h in &headers {
+        if let Some((k, v)) = h.split_once(':')
+            && k.eq_ignore_ascii_case("host")
+        {
+            let Ok((hdr_host, _)) = split_host_port(v.trim(), port) else {
+                let _ = send_error(&mut client, "400 Bad Request", "malformed Host header", None)
+                    .await;
+                return Ok(());
+            };
+            if !hdr_host.eq_ignore_ascii_case(host) {
+                killswitch.record_blocked();
+                policy.log_decision("BLOCKED", method, target, "Host header mismatch");
+                let _ = send_error(
+                    &mut client,
+                    "400 Bad Request",
+                    "Host header does not match request URI",
+                    None,
+                )
+                .await;
+                return Ok(());
+            }
+        }
+    }
 
     if let Err(reason) = policy.is_host_allowed(host) {
         killswitch.record_blocked();
@@ -502,11 +576,10 @@ where
     let Some((_conn_guard, mut kill_rx)) = killswitch.register_conn() else {
         killswitch.record_blocked();
         policy.log_decision("KILLSWITCH", method, target, "tripped during registration");
-        let _ = send_error(
+        let _ = send_killswitch_error(
             &mut client,
-            "503 Service Unavailable",
+            &policy,
             "sandbox-claude sandbox network disconnected (kill-switch engaged)",
-            Some("X-Sandbox-Claude: emergency-cutoff"),
         )
         .await;
         return Ok(());
@@ -517,11 +590,10 @@ where
         _ = &mut kill_rx => {
             killswitch.record_blocked();
             policy.log_decision("KILLSWITCH", method, target, "tripped during upstream dial");
-            let _ = send_error(
+            let _ = send_killswitch_error(
                 &mut client,
-                "503 Service Unavailable",
+                &policy,
                 "sandbox-claude sandbox network disconnected (kill-switch engaged)",
-                Some("X-Sandbox-Claude: emergency-cutoff"),
             )
             .await;
             return Ok(());
@@ -532,11 +604,10 @@ where
                     drop(s);
                     killswitch.record_blocked();
                     policy.log_decision("KILLSWITCH", method, target, "tripped after upstream dial");
-                    let _ = send_error(
+                    let _ = send_killswitch_error(
                         &mut client,
-                        "503 Service Unavailable",
+                        &policy,
                         "sandbox-claude sandbox network disconnected (kill-switch engaged)",
-                        Some("X-Sandbox-Claude: emergency-cutoff"),
                     )
                     .await;
                     return Ok(());
@@ -569,13 +640,18 @@ where
 
     let mut out = format!("{} {} {}\r\n", method, path_and_query, version);
     for h in headers {
-        if h.to_ascii_lowercase().starts_with("proxy-connection:") {
+        let lower = h.to_ascii_lowercase();
+        if lower.starts_with("proxy-connection:") || lower.starts_with("connection:") {
             continue;
         }
         out.push_str(&h);
     }
-    out.push_str("\r\n");
+    // Force Connection: close so subsequent HTTP keep-alive requests cannot bypass policy/logging.
+    out.push_str("Connection: close\r\n\r\n");
     upstream.write_all(out.as_bytes()).await?;
+    if !buffered.is_empty() {
+        upstream.write_all(&buffered).await?;
+    }
 
     tokio::select! {
         biased;
@@ -626,15 +702,19 @@ async fn handle_socks5<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    // 1. Greeting: [VER, NMETHODS, METHODS...]
+    // 1. Greeting: [VER, NMETHODS, METHODS...] (with handshake timeout)
     let mut hdr = [0u8; 2];
-    reader.read_exact(&mut hdr).await?;
+    tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.read_exact(&mut hdr))
+        .await
+        .map_err(|_| anyhow::anyhow!("SOCKS5 greeting timeout"))??;
     if hdr[0] != 0x05 {
         return Ok(());
     }
     let nmethods = hdr[1] as usize;
     let mut methods = vec![0u8; nmethods];
-    reader.read_exact(&mut methods).await?;
+    tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.read_exact(&mut methods))
+        .await
+        .map_err(|_| anyhow::anyhow!("SOCKS5 methods timeout"))??;
 
     if let Some(expected_pw) = &policy.required_socks_password {
         if !methods.contains(&0x02) {
@@ -645,18 +725,26 @@ where
 
         // RFC 1929 Username/Password authentication
         let mut auth_hdr = [0u8; 2];
-        reader.read_exact(&mut auth_hdr).await?;
+        tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.read_exact(&mut auth_hdr))
+            .await
+            .map_err(|_| anyhow::anyhow!("SOCKS5 auth header timeout"))??;
         if auth_hdr[0] != 0x01 {
             let _ = reader.get_mut().write_all(&[0x01, 0x01]).await;
             return Ok(());
         }
         let ulen = auth_hdr[1] as usize;
         let mut uname = vec![0u8; ulen];
-        reader.read_exact(&mut uname).await?;
+        tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.read_exact(&mut uname))
+            .await
+            .map_err(|_| anyhow::anyhow!("SOCKS5 auth username timeout"))??;
         let mut plen_buf = [0u8; 1];
-        reader.read_exact(&mut plen_buf).await?;
+        tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.read_exact(&mut plen_buf))
+            .await
+            .map_err(|_| anyhow::anyhow!("SOCKS5 auth password length timeout"))??;
         let mut passwd = vec![0u8; plen_buf[0] as usize];
-        reader.read_exact(&mut passwd).await?;
+        tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.read_exact(&mut passwd))
+            .await
+            .map_err(|_| anyhow::anyhow!("SOCKS5 auth password timeout"))??;
 
         let ok = uname == b"gate" && passwd == expected_pw.as_bytes();
         if !ok {
@@ -673,7 +761,9 @@ where
 
     // 2. Request: [VER, CMD, RSV, ATYP, DST.ADDR, DST.PORT]
     let mut req_hdr = [0u8; 4];
-    reader.read_exact(&mut req_hdr).await?;
+    tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.read_exact(&mut req_hdr))
+        .await
+        .map_err(|_| anyhow::anyhow!("SOCKS5 request header timeout"))??;
     if req_hdr[0] != 0x05 {
         return Ok(());
     }
@@ -685,19 +775,27 @@ where
     let host = match req_hdr[3] {
         0x01 => {
             let mut b = [0u8; 4];
-            reader.read_exact(&mut b).await?;
+            tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.read_exact(&mut b))
+                .await
+                .map_err(|_| anyhow::anyhow!("SOCKS5 IPv4 timeout"))??;
             Ipv4Addr::from(b).to_string()
         }
         0x03 => {
             let mut len = [0u8; 1];
-            reader.read_exact(&mut len).await?;
+            tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.read_exact(&mut len))
+                .await
+                .map_err(|_| anyhow::anyhow!("SOCKS5 domain len timeout"))??;
             let mut domain = vec![0u8; len[0] as usize];
-            reader.read_exact(&mut domain).await?;
+            tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.read_exact(&mut domain))
+                .await
+                .map_err(|_| anyhow::anyhow!("SOCKS5 domain timeout"))??;
             String::from_utf8_lossy(&domain).into_owned()
         }
         0x04 => {
             let mut b = [0u8; 16];
-            reader.read_exact(&mut b).await?;
+            tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.read_exact(&mut b))
+                .await
+                .map_err(|_| anyhow::anyhow!("SOCKS5 IPv6 timeout"))??;
             Ipv6Addr::from(b).to_string()
         }
         _ => {
@@ -707,7 +805,9 @@ where
     };
 
     let mut port_buf = [0u8; 2];
-    reader.read_exact(&mut port_buf).await?;
+    tokio::time::timeout(CLIENT_HANDSHAKE_TIMEOUT, reader.read_exact(&mut port_buf))
+        .await
+        .map_err(|_| anyhow::anyhow!("SOCKS5 port timeout"))??;
     let port = u16::from_be_bytes(port_buf);
     let target = format!("{}:{}", host, port);
 
@@ -796,6 +896,30 @@ where
     Ok(())
 }
 
+async fn send_killswitch_error<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    policy: &ProxyPolicy,
+    verbose_message: &str,
+) -> Result<()> {
+    if policy.hide_sandbox_markers {
+        send_error(
+            stream,
+            "503 Service Unavailable",
+            "upstream network unavailable",
+            None,
+        )
+        .await
+    } else {
+        send_error(
+            stream,
+            "503 Service Unavailable",
+            verbose_message,
+            Some("X-Sandbox-Claude: emergency-cutoff"),
+        )
+        .await
+    }
+}
+
 async fn send_error<S: AsyncWrite + Unpin>(
     stream: &mut S,
     status: &str,
@@ -841,6 +965,7 @@ mod tests {
             required_auth_token: None,
             required_socks_password: None,
             egress_log_path: PathBuf::from("/tmp/sandbox-claude-test-egress.log"),
+            hide_sandbox_markers: false,
         };
         assert!(policy.is_host_allowed("api.anthropic.com").is_ok());
         assert!(policy.is_host_allowed("raw.github.com").is_ok());
@@ -886,6 +1011,7 @@ mod tests {
             required_auth_token: None,
             required_socks_password: None,
             egress_log_path: PathBuf::from("/tmp/sandbox-claude-test-egress.log"),
+            hide_sandbox_markers: false,
         };
         assert!(policy.is_host_allowed("claude.ai").is_ok());
         let err = policy
@@ -915,6 +1041,7 @@ mod tests {
             required_auth_token: None,
             required_socks_password: None,
             egress_log_path: dir.join("egress.log"),
+            hide_sandbox_markers: false,
         };
         policy.log_decision(
             "BLOCKED",
@@ -967,6 +1094,7 @@ mod tests {
             required_auth_token: None,
             required_socks_password: None,
             egress_log_path: std::env::temp_dir().join("sandbox-claude-test-egress-cut.log"),
+            hide_sandbox_markers: false,
         }));
         let ks = KillSwitch::new(
             true,
@@ -1065,6 +1193,7 @@ mod tests {
             required_auth_token: None,
             required_socks_password: Some("secTok99".into()),
             egress_log_path: std::env::temp_dir().join("sandbox-claude-test-socks5-egress.log"),
+            hide_sandbox_markers: false,
         }));
         let ks = KillSwitch::new(
             true,
@@ -1161,6 +1290,7 @@ mod tests {
             required_auth_token: None,
             required_socks_password: None,
             egress_log_path: std::env::temp_dir().join("sandbox-claude-test-egress-dial.log"),
+            hide_sandbox_markers: false,
         }));
         let ks = KillSwitch::new(
             true,
@@ -1198,5 +1328,172 @@ mod tests {
         assert!(ks.is_tripped(), "an unreachable upstream must trip the kill-switch");
 
         proxy.shutdown();
+    }
+
+    #[tokio::test]
+    async fn killswitch_hides_sandbox_markers_when_configured() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpStream;
+
+        let dialer = SharedDialer::new(Arc::new(
+            crate::upstream::UpstreamDialer::from_config("", "", false).unwrap(),
+        ));
+        let policy = SharedPolicy::new(Arc::new(ProxyPolicy {
+            mode: NetworkMode::Open,
+            allow_domains: vec![],
+            allow_ip_literals: true,
+            required_auth_token: Some("Basic expected".into()),
+            required_socks_password: None,
+            egress_log_path: std::env::temp_dir().join("sandbox-claude-test-egress-markers.log"),
+            hide_sandbox_markers: true,
+        }));
+        let ks = KillSwitch::new(
+            true,
+            2,
+            std::env::temp_dir().join("sandbox-claude-test-ks-markers.log"),
+        );
+        ks.record_host_fluctuation("manual cut");
+
+        let proxy = start_tcp_proxy(dialer, policy, Arc::clone(&ks))
+            .await
+            .unwrap();
+        let port = proxy.tcp_port.unwrap();
+
+        // 1. 407 response omits `sandbox-claude` wording
+        let mut unauth = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        unauth
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        let _ = unauth.read_to_end(&mut buf).await;
+        let s407 = String::from_utf8_lossy(&buf);
+        assert!(s407.starts_with("HTTP/1.1 407"), "got: {s407}");
+        assert!(
+            !s407.to_ascii_lowercase().contains("sandbox-claude"),
+            "407 leaked sandbox marker: {s407}"
+        );
+
+        // 2. 503 kill-switch response omits `X-Sandbox-Claude` header and `sandbox-claude` text
+        let mut authed = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        authed
+            .write_all(
+                b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nProxy-Authorization: Basic expected\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        buf.clear();
+        let _ = authed.read_to_end(&mut buf).await;
+        let s503 = String::from_utf8_lossy(&buf);
+        assert!(s503.starts_with("HTTP/1.1 503"), "got: {s503}");
+        assert!(
+            !s503.to_ascii_lowercase().contains("sandbox-claude"),
+            "503 leaked sandbox marker: {s503}"
+        );
+
+        proxy.shutdown();
+    }
+
+    #[tokio::test]
+    async fn plain_http_preserves_body_blocks_host_mismatch_and_bracketed_ipv6() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_port = echo.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo.accept().await {
+                tokio::spawn(async move {
+                    let mut req = vec![0u8; 4096];
+                    let n = s.read(&mut req).await.unwrap_or(0);
+                    let body = String::from_utf8_lossy(&req[..n]).into_owned();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dialer = SharedDialer::new(Arc::new(
+            crate::upstream::UpstreamDialer::from_config("", "", false).unwrap(),
+        ));
+        let policy = SharedPolicy::new(Arc::new(ProxyPolicy {
+            mode: NetworkMode::Open,
+            allow_domains: vec![],
+            allow_ip_literals: true,
+            required_auth_token: None,
+            required_socks_password: None,
+            egress_log_path: std::env::temp_dir().join("sandbox-claude-test-egress-plain.log"),
+            hide_sandbox_markers: false,
+        }));
+        let ks = KillSwitch::new(
+            false,
+            2,
+            std::env::temp_dir().join("sandbox-claude-test-ks-plain.log"),
+        );
+        let proxy = start_tcp_proxy(dialer, policy.clone(), Arc::clone(&ks))
+            .await
+            .unwrap();
+        let port = proxy.tcp_port.unwrap();
+
+        // 1. Plain HTTP POST body arriving in the same packet as headers must not be dropped.
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let payload = "hello=world&ok=1";
+        let req = format!(
+            "POST http://127.0.0.1:{echo_port}/submit HTTP/1.1\r\nHost: 127.0.0.1:{echo_port}\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).await.unwrap();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(text.starts_with("HTTP/1.1 200"), "got: {text}");
+        assert!(text.contains(payload), "POST body was lost: {text}");
+        assert!(
+            text.contains("Connection: close"),
+            "missing forced Connection: close: {text}"
+        );
+
+        // 2. Host header mismatch must be rejected with 400.
+        let mut c = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        c.write_all(
+            format!(
+                "GET http://127.0.0.1:{echo_port}/ HTTP/1.1\r\nHost: evil.example.com\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 400"),
+            "got: {}",
+            String::from_utf8_lossy(&resp)
+        );
+
+        proxy.shutdown();
+
+        // 3. Bracketed IPv6 loopback must be blocked when block_private_ips = true.
+        let priv_dialer = SharedDialer::new(Arc::new(
+            crate::upstream::UpstreamDialer::from_config("", "", true).unwrap(),
+        ));
+        let priv_proxy = start_tcp_proxy(priv_dialer, policy, ks).await.unwrap();
+        let priv_port = priv_proxy.tcp_port.unwrap();
+        let mut c = TcpStream::connect(("127.0.0.1", priv_port)).await.unwrap();
+        c.write_all(b"GET http://[::1]:8080/ HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        c.read_to_end(&mut resp).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 403"),
+            "bracketed IPv6 bypassed block_private_ips: {}",
+            String::from_utf8_lossy(&resp)
+        );
+        priv_proxy.shutdown();
     }
 }

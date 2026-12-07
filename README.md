@@ -85,7 +85,7 @@ sandbox-claude 就是为解决这些问题而写的，设计上坚持四条原�
 | 顺序 | 关卡 | 拦截结果 |
 | --- | --- | --- |
 | ① | Kill-Switch 熔断状态检查 | HTTP `503` / SOCKS5 `0x03`，日志 `KILLSWITCH` |
-| ② | 域名白名单（`mode` + `allow_domains`，支持 `*.example.com`）与 IP 字面量策略 | HTTP `403` / SOCKS5 `0x02`，日志 `BLOCKED` |
+| ② | 域名策略（`mode` + `allow_domains`，支持 `*.example.com`）与 IP 字面量策略。默认 `mode = "open"` + `allow_ip_literals = true`：所有外部网站直接放行；需要白名单时改为 `"strict"` / `"dev"` | HTTP `403` / SOCKS5 `0x02`，日志 `BLOCKED` |
 | ③ | 向熔断器注册连接（熔断期间直接失败） | — |
 | ④ | 上游拨号 + 私网 / 特殊地址拦截（RFC1918、回环、链路本地、`169.254.169.254`、CGNAT、IPv6 ULA 等，防 SSRF） | `BLOCKED` / `UPSTREAM_ERR` |
 
@@ -110,7 +110,7 @@ sandbox-claude 就是为解决这些问题而写的，设计上坚持四条原�
 
 1. `network.stack = "tun"`，且已配置独立出口（Sidecar 配置文件 / `upstream` / `bind_interface` 至少一项）；
 2. Linux 上 `/dev/net/tun` 可用；
-3. **端到端预检通过**：真实走一遍 `Fake-DNS → tun0 → Gate → Sidecar`，对 `claude.ai:443`（可配置）发送手写 TLS 1.2 ClientHello 并校验 ServerHello，不通则不启动 Claude Code。
+3. **端到端预检通过**：真实走一遍 `Fake-DNS → tun0 → Gate → Sidecar`，对 `claude.ai:443`（可配置）发送手写 TLS 1.2/1.3 ClientHello 并校验 ServerHello，不通则不启动 Claude Code。
 
 #### 3.6 Network Watchdog 与 Kill-Switch（只断网、不杀进程）
 
@@ -126,7 +126,24 @@ sandbox-claude 就是为解决这些问题而写的，设计上坚持四条原�
 - 熔断时 `trip()` 立即向所有已注册连接广播取消信号，毫秒级双向关闭全部活跃隧道并拒绝新连接；**不向任何 Claude Code / `bwrap` 进程发信号**，会话上下文完整保留。
 - 恢复：`recovery = "auto"`（默认）在网络静默 `cooldown_sec`（默认 5 秒）后自动探活恢复，必要时自动热重启 Sidecar 适配新网卡 IP；`recovery = "manual"` 需手动 `sc net resume`。启动校验、自动恢复和 `sc net resume` 用的都是同一个端到端探活（TLS ServerHello 或出口 IP 查询），`probe_target` 留空且未开 `pin_egress_ip` 时则不做校验。
 - 为什么不能只连 TCP：xray 的 SOCKS 入站在连上远端之前就回 CONNECT 成功，vless / trojan / shadowsocks 等协议也不会把远端拨号结果传回来，所以经 Sidecar 拨通 TCP 说明不了任何问题，必须等到目标服务器自己的应答。
-- Netlink 降噪：忽略 `lo`、`veth*`、`docker*`、`br-*`、`cni*`、`podman*`、`virbr*` 的 **link** 事件（地址与路由事件不降噪）。
+- Netlink 降噪：忽略容器与虚拟网卡（`lo`、`veth*`、`docker*`、`br-*`、`cni*`、`podman*`、`virbr*`、`vnet*`、`lxc*`、`incus*`、`cali*`、`flannel*`、`cilium*`、`vboxnet*`、`vmnet*`）的 link / address / route 抖动，并忽略 `UP/RUNNING/LOWER_UP` 状态未变的 `RTM_NEWLINK`（如 Wi-Fi 扫描）。
+
+#### 3.7 与宿主机网络的边界 & 端口转发
+
+- **沙盒 → 宿主机**：始终隔离。Gate 拨号前拦截回环、RFC1918 私网、链路本地、云元数据、`0.0.0.0/8`、`198.18.0.0/15`、IPv4-mapped/compatible IPv6、NAT64 等地址以及 `localhost` / `*.localhost`（`block_private_ips = true`）；本地直连 / `socks5://` 解析结果会拦截，`socks5h://`（含 Sidecar）与 `http://` 上游的远端 DNS 解析结果则取决于远端代理服务器自身 ACL。
+- **宿主机 → 沙盒**：沙盒运行在独立网络命名空间里，内部监听的端口（开发服务器、调试端口等）只有**被转发后**宿主机才能访问。转发能力默认开启，但默认**不转发任何端口**。
+
+```toml
+[network.port_forward]
+enabled = true                    # 默认 true；false = 彻底关闭转发能力
+ports = []                        # 默认为空；例如 ["3000", "8080:5173"]（宿主端口:沙盒端口），随 sc / sc shell 会话自动转发
+bind = "127.0.0.1"                # "0.0.0.0" 会暴露给局域网
+```
+
+- 持有网络命名空间的进程（共享模式的 `__tun-holder`、独立模式的 `__tun-exec`）会在进入沙盒网络命名空间**之前**于 `run/`（0700，从不挂进 TUN 沙盒）绑定 0600 转发套接字（归属宿主 netns，因此在沙盒内 `/proc/net/unix` 不可见、不泄露宿主机路径）；宿主机侧监听 `bind:<宿主端口>`，每条连接转到沙盒内 `127.0.0.1:<沙盒端口>`（回落 `[::1]`）。`enabled = false` 时这个套接字根本不存在。方向只有宿主机 → 沙盒，沙盒内代码用不到它。
+- `enabled` 属于共享出口守护进程的配置：修改后需关闭所有会话再 `sc net restart`。`ports` / `bind` 只影响各会话自己的宿主侧监听，改了不用重启守护进程，新会话直接生效。
+- 临时转发：`sc port forward 3000 [8080:5173 …]`，前台运行到 Ctrl-C；有多个独立会话时用 `--session <PID>` 指定。查看沙盒内监听端口：`sc port ls`。
+- 共享出口下所有沙盒共用同一个网络命名空间，转发到的是这个命名空间里的端口。
 
 ### 4. 工作区、挂载与开发体验
 
@@ -143,10 +160,10 @@ sandbox-claude 就是为解决这些问题而写的，设计上坚持四条原�
 
 ### 5. 设备指纹隐藏与持久化虚拟设备画像（`[privacy]`，默认全开）
 
-- 每个账号池自动生成并持久化一份虚拟设备身份 `pools/<账号>/device-profile.json`（0600）：hostname、用户名、UID/GID `1000`、`machine-id`、`boot_id`、根分区 UUID、MAC（CPU 型号 / 核数 / 内存只用于 macOS MicroVM 的规格）。同一账号跨会话画像稳定，多账号互不关联；宿主机重启后 `boot_id` 也会换新（和真机一样），而不是一个永远不变的 `boot_id`。
+- 每个账号池自动生成并持久化一份虚拟设备身份 `pools/<账号>/device-profile.json`（0600）：hostname、用户名、UID/GID `1000`、`machine-id`、`boot_id`、根分区 UUID（MAC、CPU 型号 / 核数 / 内存仅用于 macOS MicroVM 的规格，Linux `IFF_TUN` 为纯三层设备无 MAC）。同一账号跨会话画像稳定，多账号互不关联；宿主机重启后 `boot_id` 也会换新（和真机一样），而不是一个永远不变的 `boot_id`。
 - **原则：只伪造沙盒里没有别的途径能核对的值，系统调用本来就能读到的值保持真实。** 自相矛盾的伪造（比如 `/proc/meminfo` 说 64 GiB、`sysinfo(2)` 说 16 GiB）本身就是比真实值更强的指纹。
-- 沙盒内通过 `bwrap --ro-bind-data` **内存直注**（零临时文件、不泄露宿主机路径）屏蔽 / 伪造：UTS `hostname`、虚拟 UID/GID、`/etc/machine-id`、`/var/lib/dbus/machine-id`、`/etc/hostname`、`/etc/hosts`、`/etc/passwd`、`/etc/group`、`/etc/subuid`、`/etc/subgid`、`/etc/fstab`（文件系统类型 / btrfs 子卷与 mountinfo 一致）、`/etc/crypttab`、`/proc/sys/kernel/random/boot_id`；`/proc/version` 与 `/proc/cmdline` 按**真实运行的内核**（`uname -r` 无法伪造）生成，只替换编译者 `user@host` 和根分区 UUID。
-- 隐藏硬件清单（`mask_hardware_info`）：`/proc/asound`、`/proc/bus`（输入设备名会直接暴露机型，如 `MacBookPro17,1 Touch Bar`）、`/proc/driver`、`/proc/irq`、`/proc/scsi`、`/proc/acpi` 盖上空的只读 tmpfs；`/proc/modules`、`kallsyms`、`config.gz`、`iomem`、`ioports`、`misc`、`fb`、`consoles`、`mtd`、`timer_list`、`sched_debug` 置空，`/proc/interrupts` 只留 CPU 表头；`/proc/partitions`、`/proc/diskstats` 只保留可见挂载背后的设备（及其父盘），其余分区布局（如 Apple Silicon 的 iBoot / macOS / 恢复分区）不再可见。
+- 沙盒内通过 `bwrap --ro-bind-data` **内存直注**（零临时文件、不泄露宿主机路径）屏蔽 / 伪造：UTS `hostname`、虚拟 UID/GID、`/etc/machine-id`、`/var/lib/dbus/machine-id`、`/etc/hostname`、`/etc/hosts`、`/etc/passwd`、`/etc/group`、`/etc/subuid`、`/etc/subgid`、`/etc/fstab`（文件系统类型 / btrfs 子卷与 mountinfo 一致）、`/etc/crypttab`、`/proc/sys/kernel/random/boot_id`、`/proc/sys/kernel/domainname`、`/proc/keys`、`/proc/key-users`；`/proc/version` 与 `/proc/cmdline` 按**真实运行的内核**（`uname -r` 无法伪造）生成，只替换编译者 `user@host` 和根分区 UUID。
+- 隐藏硬件与宿主清单（`mask_hardware_info`）：`/proc/asound`、`/proc/bus`（输入设备名会直接暴露机型，如 `MacBookPro17,1 Touch Bar`）、`/proc/driver`、`/proc/dynamic_debug`、`/proc/fs`、`/proc/irq`、`/proc/pressure`、`/proc/scsi`、`/proc/acpi`、`/proc/sys/fs/binfmt_misc`、`/proc/tty` 以及 `/usr/lib/firmware`（含 merged-`/usr` 的 `/lib/firmware`）、`/usr/lib/modules`、`/usr/share/applications`、`/usr/local/share/applications` 盖上空的只读 tmpfs；`/proc/modules`、`kallsyms`、`config.gz`、`bootconfig`、`iomem`、`ioports`、`misc`、`fb`、`consoles`、`mtd`、`timer_list`、`sched_debug`、`schedstat`、`locks`、`crypto`、`softirqs`、`cgroups`、`swaps`、`devices`、`mdstat`、`filesystems`、`loadavg` 置空或中性化，`/proc/interrupts` 只留 CPU 表头；`/proc/partitions`、`/proc/diskstats` 只保留可见挂载背后的设备（及其父盘），其余分区布局（如 Apple Silicon 的 iBoot / macOS / 恢复分区）不再可见。
 - **不伪造**：CPU 型号与核数（`MIDR_EL1` / `CPUID`、`sched_getaffinity` 能读到真实值）、内存总量（`sysinfo(2)`、`sysconf(_SC_PHYS_PAGES)`）、uptime（`CLOCK_BOOTTIME`、`/proc/stat` 的 `btime`）、内核版本（`uname(2)`）。这些熵很低，但自编内核的 release 字符串比较少见，介意的话换发行版内核。
 - 隐藏沙盒特征：不注入 `SANDBOX_CLAUDE_*` 环境变量，内部入口挂到中性路径 `/run/bin/...`；当前项目重映射为 `/workspace/<目录名>`、宿主机 `$HOME` 工具链重映射至 `/var/local/toolchains/`，避免宿主机真实用户名出现在 `PWD` / `PATH`。
 - 随时查看或轮换：`sc account identity [账号名] [--rotate]`。
@@ -160,6 +177,7 @@ sandbox-claude 就是为解决这些问题而写的，设计上坚持四条原�
 - `sc doctor`：检查 OS / 架构、配置文件、代理目录、`.claude` 作用域与账号、沙盒语言 / 时区、生效挂载、沙盒后端（`bwrap`）、`/dev/net/tun`、设备隐私开关、`claude` 可执行文件、独立出口配置、已安装的 Sidecar 内核与 Sidecar 配置（任一项不通过则退出码为 1）。
 - `sc sandbox list | info | rm`：统一管理所有沙盒作用域——shared 账号池 `shared:<pool>`（`pools/<pool>/home`）与 isolated 单项目沙盒 `isolated:<id>`（`sandboxes/<id>/home`）。`list` 给出作用域、类型、虚拟用户名、占用大小、最近使用、是否有活跃会话与所属工作区（已不存在的工作区标记为 `(gone)`；`--json` 机器可读）；`info` 展开路径、占用、虚拟设备画像、生效 guest `$HOME`、残留的旧 guest HOME 引用、Claude 账号登录状态与活跃会话；`rm` 只接受 `pools/` 与 `sandboxes/` 的直接子目录（拒绝符号链接与隐藏 staging 目录），作用域仍有会话在用时默认拒绝（`--force` 覆盖），且从不删除账号：`shared:<pool>` 只重置沙盒环境、保留登录 / settings.json / 会话与输入历史，`isolated:<id>` 删除前先把其中的登录保存为账号；macOS MicroVM 还会顺带 `limactl delete` 对应实例。`sc login` 或 `sc sandbox` 中途被强杀留下的隐藏临时目录会在下次运行这两类命令时自动清理。作用域 ↔ 工作区记录在 `<作用域>/sandbox.json`，活跃会话登记在 `run/session-<pid>.json`（退出即删，进程已死则自动清理）。
 - `sc net status | up | down | reload | restart | cut | resume`：共享出口状态查询、启停、热重载、紧急断网与恢复。
+- `sc port ls | forward <端口>…`：列出沙盒内监听端口、把沙盒端口转发到宿主机（见 3.7）。
 - `sc logs [--blocked] [--killswitch] [-n N] [--no-follow]`：实时查看放行 / 拦截 / 熔断日志（默认持续跟随）。
 - `sc init [--force]`：生成带逐字段中文注释的 `config.toml` 与全套代理示例模板。
 - `sc install [--dir]`：把二进制安装到 `~/.local/bin` 并创建短命令 `sc`。
@@ -324,13 +342,13 @@ pool = "default"             # 默认账号
 account_prompt = "auto"      # auto | always | never
 
 [network]
-mode = "strict"              # strict | dev | open
+mode = "open"                # open（默认）| strict | dev
 shared_egress = true         # 所有沙盒共用一个 tun0 / Sidecar / Kill-Switch
 stack = "tun"                # 启动门禁要求必须是 "tun"（sc use 会自动设置）
 upstream = ""                # 不使用 Sidecar 时的独立上游，如 socks5h://127.0.0.1:10808
 # allow_domains = ["*.example.com"]  # strict / dev 模式下额外放行的域名；不写沿用默认 8 个开发源，写了会整体覆盖
 block_private_ips = true     # 拦截私网 / 回环 / 链路本地 / 云元数据 IP
-allow_ip_literals = false    # 是否允许直接访问 IP 字面量
+allow_ip_literals = true     # 默认 true（open 模式下放行公网 IP 字面量）；strict/dev 模式下建议设为 false
 
 [network.sidecar]
 enabled = true
@@ -375,7 +393,7 @@ backend = "seatbelt"         # seatbelt | microvm（开发中）
 
 几点容易踩的默认值：
 
-- `mode = "strict"` 并非只放行 Anthropic 域名：默认 `allow_domains` 已包含 GitHub、npm、PyPI、crates.io 等 8 个开发源；`dev` 会再追加 GitLab、Go、RubyGems、Debian / Ubuntu 等；`open` 放行所有域名，但仍拦截私网 IP 与 IP 字面量。
+- 默认 `mode = "open"` + `allow_ip_literals = true`（放行所有公网域名与公网 IP 字面量，仍拦截私网 / 回环 / 云元数据 IP）；需要白名单时改为 `mode = "strict"`（默认 `allow_domains` 已包含 GitHub、npm、PyPI、crates.io 等 8 个开发源）或 `"dev"`（再追加 GitLab、Go、RubyGems、Debian / Ubuntu 等），并建议把 `allow_ip_literals` 设为 `false`。
 - `sc init` 生成的配置是 `stack = "proxy"`，必须先执行一次 `sc use <代理>` 才能启动 `sc`。
 - `sc use` / `sc account use` / `sc login --default` / `sc account rename` 会按模板重写整个 `config.toml`，手写的未知键会丢失。
 
@@ -416,14 +434,14 @@ macOS 侧**不是空壳**：`src/sandbox/macos.rs`（Seatbelt）与 `src/sandbox
 
 ## 已知限制与注意事项
 
-- **工具链挂载不过滤凭据**：自动挂载的 `~/.cargo`、`~/.npmrc` 等是整目录只读暴露，敏感内容请改用精确挂载或关闭 `auto_mount_toolchains`。
+- **工具链挂载不过滤目录内凭据**：自动挂载的 `~/.nvm`、`~/.pyenv`、`~/.volta`、`~/.local/bin` 等目录是整目录只读暴露（`~/.cargo` 仅挂载 `bin/`，不含 `credentials.toml`；`~/.npmrc` 也不会挂载）；若有敏感内容请改用精确挂载或关闭 `auto_mount_toolchains`。
 - **受保护的 guest 路径是精确匹配**：只拒绝 `/usr`、`/etc`、`/proc`、`/run` 等本身，`/usr/local`、`/etc/foo` 这类子路径不会被拒绝。
-- **`sc --proxy` 临时切换需要 `stack = "tun"` 已持久化**（即先执行过一次 `sc use`）；它会绕过共享守护进程，为本次会话拉起独立的 Sidecar / Gate / Kill-Switch / `tun0`。
+- **`sc --proxy` 临时切换**：本次会话内会自动启用 `tun` 栈并绕过共享守护进程，拉起独立的 Sidecar / Gate / Kill-Switch / `tun0`，不改写保存的 `config.toml`。
 - **共享守护进程不会空闲自动退出**，请用 `sc net down` 停止。
-- **`socks5h://` 上游无法校验解析后的 IP**：远端 DNS 解析时只校验 IP 字面量，防 SSRF 强度弱于 `socks5://`（本地解析）与 Sidecar 场景。
-- **`bypass_host_tun` 对 mihomo / clash 在 Linux 上无效**（`interface-name` 仅在 macOS 注入），只有 sing-box 与 xray 生效。
+- **`socks5h://`（含所有 Sidecar）与 `http://` 上游无法在本地校验远端解析后的 IP**：Gate 拦截字面量私网 IP 以及 `localhost` / `*.localhost`，远端 DNS 解析结果依赖代理服务器自身 ACL 防 SSRF。
+- **`bypass_host_tun` 对 mihomo / clash 在 Linux 上无效**（`interface-name` 仅在 macOS 注入），且对 Linux 下使用 `not fwmark` 策略路由或 `0.0.0.0/1` 路由的宿主机全局 TUN 无法单靠绑定物理网卡 IP 绕过。
 - **`allow_host_fallback` 是空配置项**：目前没有任何代码读取它，Fail-Closed 不会因此被削弱。
-- **`recovery = "manual"` 时启动仍会自动尝试恢复**：若共享守护进程处于熔断状态，`sc` 启动会先做一次带校验的 `Resume`，失败才拒绝启动。
+- **`recovery = "manual"` 或手动 `sc net cut` / `sc use off` 熔断时**：新启动的 `sc` 会拒绝自动恢复并提示先运行 `sc net resume`，避免后台静默恢复网络。
 - **Linux Gate 无 token 鉴权**：依赖 0600 的 Unix Socket 权限（TUN 模式下沙盒进程根本接触不到该套接字，由宿主机侧的 `tun0` 持有者接入）；token 鉴权只在 macOS 的 TCP Gate 上启用。
 
 ---

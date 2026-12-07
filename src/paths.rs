@@ -142,8 +142,15 @@ impl GatePaths {
                 .with_context(|| format!("failed to create directory {}", dir.display()))?;
         }
 
-        let _ = fs::set_permissions(&self.claude_config_dir, fs::Permissions::from_mode(0o700));
-        let _ = fs::set_permissions(&self.run_dir, fs::Permissions::from_mode(0o700));
+        for private_dir in [
+            &self.data_root,
+            &self.sandbox_home,
+            &self.claude_config_dir,
+            &self.run_dir,
+            &self.logs_dir,
+        ] {
+            let _ = fs::set_permissions(private_dir, fs::Permissions::from_mode(0o700));
+        }
 
         if disable_nested_sandbox {
             ensure_nested_sandbox_disabled(&self.claude_config_dir)?;

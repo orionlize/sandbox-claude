@@ -238,7 +238,7 @@ impl Asm {
 /// ```text
 ///   ld arch
 ///   jeq arch_i → block_i              (for every ABI)
-///   ret ALLOW                         (ABI we do not know about: nothing to translate)
+///   ret ERRNO(EPERM)                  (ABI we do not know about: fail-closed)
 /// block_i:
 ///   ld nr
 ///   [jge X32_BIT → EPERM]             (x86_64 only)
@@ -262,7 +262,8 @@ fn build_program(rules: &[ArchRule]) -> Vec<SockFilter> {
     for (rule, &block) in rules.iter().zip(&blocks) {
         a.jeq(rule.audit_arch, To::L(block), To::Next);
     }
-    a.ret(SECCOMP_RET_ALLOW);
+    // Fail-closed on unknown/unexpected ABIs so an unmodeled ABI cannot bypass syscall filtering.
+    a.ret(SECCOMP_RET_ERRNO | EPERM);
 
     for (rule, &block) in rules.iter().zip(&blocks) {
         let ioctl = a.label();
@@ -389,8 +390,8 @@ mod tests {
                 );
             }
         }
-        // An ABI the filter does not know is passed through untouched.
-        assert_eq!(run(&prog, 0x1234, 16, TIOCSTI as u64), SECCOMP_RET_ALLOW);
+        // An ABI the filter does not know is rejected fail-closed.
+        assert_eq!(run(&prog, 0x1234, 16, TIOCSTI as u64), DENY);
     }
 
     #[test]

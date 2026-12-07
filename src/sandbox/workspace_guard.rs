@@ -151,6 +151,8 @@ pub struct WorkspaceGuard {
     protected: BTreeSet<PathBuf>,
     /// `core.hooksPath` directories inside the workspace and the hooks they held before launch.
     hooks_paths: Vec<(PathBuf, BTreeMap<OsString, u64>)>,
+    /// Existing config include targets inside the workspace and their pre-launch fingerprints.
+    existing_includes: Vec<(PathBuf, Option<u64>)>,
     /// Config include targets inside the workspace that did not exist before launch.
     missing_includes: Vec<PathBuf>,
     /// Pending todo lists of the top-level repository before launch.
@@ -192,7 +194,8 @@ fn inspect_with(ws: &Path, create_missing: bool) -> Result<WorkspaceGuard> {
     let protected: BTreeSet<PathBuf> = found
         .iter()
         .filter(|(rel, kind)| {
-            matches!(kind, Kind::Repo | Kind::WorktreeAdmin) && rel.starts_with(".git")
+            matches!(kind, Kind::Repo | Kind::WorktreeAdmin)
+                && (rel.starts_with(".git") || (rel.as_os_str().is_empty() && **kind == Kind::Repo))
         })
         .map(|(rel, _)| rel.clone())
         .collect();
@@ -236,12 +239,24 @@ fn inspect_with(ws: &Path, create_missing: bool) -> Result<WorkspaceGuard> {
     }
 
     let hasher = RandomState::new();
+    let mut existing_includes = Vec::new();
     let mut missing_includes = Vec::new();
     let mut hooks_paths = Vec::new();
-    if git == GitState::Directory {
-        let refs = top_config_references(ws)?;
+    if git != GitState::Absent || protected.contains(Path::new("")) {
+        let refs = top_config_references(ws, &git, &protected)?;
         for rel in refs.existing_includes {
-            binds.insert(rel, true);
+            // Turn every ancestor directory inside the workspace into a mount point so the sandbox
+            // cannot rename a parent directory (e.g. `ci/`) aside and swap in a rogue included config.
+            if let Some(parent) = rel.parent() {
+                let mut ancestor = PathBuf::new();
+                for comp in parent.components() {
+                    ancestor.push(comp);
+                    binds.entry(ancestor.clone()).or_insert(false);
+                }
+            }
+            binds.insert(rel.clone(), true);
+            let fp = fingerprint(&hasher, &ws.join(&rel));
+            existing_includes.push((rel, fp));
         }
         missing_includes = refs.missing_includes;
         for rel in refs.hooks_paths {
@@ -274,6 +289,7 @@ fn inspect_with(ws: &Path, create_missing: bool) -> Result<WorkspaceGuard> {
         snapshot,
         protected,
         hooks_paths,
+        existing_includes,
         missing_includes,
         todos,
         hasher,
@@ -359,19 +375,22 @@ fn scan_workspace(ws: &Path, budget: usize) -> (BTreeMap<PathBuf, Kind>, Vec<Str
                     continue;
                 }
                 b"HEAD" => head = !ft.is_dir(),
-                b"objects" => objects = ft.is_dir(),
-                b"refs" => refs = ft.is_dir(),
-                b"commondir" => commondir = ft.is_file(),
+                b"objects" => objects = ft.is_dir() || ft.is_symlink(),
+                b"refs" => refs = ft.is_dir() || ft.is_symlink(),
+                b"commondir" => commondir = ft.is_file() || ft.is_symlink(),
                 _ => {}
             }
             if ft.is_dir() {
                 subdirs.push(rel.join(&name));
             }
         }
-        if !rel.as_os_str().is_empty() && head && (commondir || (objects && refs)) {
-            // An embedded Git directory: Git uses it as-is when run inside it.
+        if head && (commondir || (objects && refs)) {
+            // An embedded (or root bare) Git directory: Git uses it as-is when run inside it.
+            let is_root = rel.as_os_str().is_empty();
             found.insert(rel, Kind::Repo);
-            continue;
+            if !is_root {
+                continue;
+            }
         }
         queue.extend(subdirs);
     }
@@ -481,11 +500,14 @@ fn list_dir(dir: &Path) -> Vec<(OsString, fs::FileType)> {
 }
 
 /// Git's own test (`is_git_directory`): `HEAD`, plus `commondir` or `objects/` and `refs/`.
+/// Treats symlinks as matching markers (matching Git's `stat()` behavior) without following them.
 fn looks_like_gitdir(dir: &Path) -> bool {
     let meta = |n: &str| fs::symlink_metadata(dir.join(n)).ok();
-    let is_dir = |n: &str| meta(n).is_some_and(|m| m.is_dir());
+    let is_dir_or_link = |n: &str| meta(n).is_some_and(|m| m.is_dir() || m.file_type().is_symlink());
+    let is_file_or_link =
+        |n: &str| meta(n).is_some_and(|m| m.is_file() || m.file_type().is_symlink());
     meta("HEAD").is_some_and(|m| !m.is_dir())
-        && (meta("commondir").is_some_and(|m| m.is_file()) || (is_dir("objects") && is_dir("refs")))
+        && (is_file_or_link("commondir") || (is_dir_or_link("objects") && is_dir_or_link("refs")))
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -674,9 +696,13 @@ struct ConfigRefs {
 /// Workspace files the top-level repository's configuration makes Git read or run: include
 /// targets (they are configuration too) and `core.hooksPath` directories (every value seen in the
 /// system, global and repository configuration, since any of them may be the effective one).
-fn top_config_references(ws: &Path) -> Result<ConfigRefs> {
+fn top_config_references(
+    ws: &Path,
+    git: &GitState,
+    protected: &BTreeSet<PathBuf>,
+) -> Result<ConfigRefs> {
     let mut refs = ConfigRefs::default();
-    let mut hooks_values: Vec<Vec<u8>> = Vec::new();
+    let mut hooks_values: Vec<(PathBuf, Vec<u8>)> = Vec::new();
 
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let xdg = std::env::var_os("XDG_CONFIG_HOME")
@@ -694,13 +720,85 @@ fn top_config_references(ws: &Path) -> Result<ConfigRefs> {
                 entries
                     .into_iter()
                     .filter(|e| e.is("core", "hookspath"))
-                    .filter_map(|e| e.value),
+                    .filter_map(|e| e.value.map(|v| (ws.to_path_buf(), v))),
             );
         }
     }
 
-    let mut queue = vec![(ws.join(".git/config"), 0usize)];
-    while let Some((file, depth)) = queue.pop() {
+    // Seed with `.git/config`, `.git/config.worktree`, linked-worktree gitdir configs, bare root
+    // configs, and every protected submodule/worktree config (preserving each submodule's worktree).
+    let mut queue: Vec<(PathBuf, PathBuf, usize)> = Vec::new();
+    match git {
+        GitState::Directory => {
+            queue.push((ws.join(".git/config"), ws.to_path_buf(), 0));
+            queue.push((ws.join(".git/config.worktree"), ws.to_path_buf(), 0));
+        }
+        GitState::GitlinkFile => {
+            if let Ok(raw) = read_regular(&ws.join(".git"), MAX_SMALL_FILE)
+                && let Some(target_bytes) = trim_newlines(&raw).strip_prefix(b"gitdir:")
+            {
+                let target_trimmed = target_bytes.trim_ascii();
+                if !target_trimmed.is_empty() {
+                    let target_path = Path::new(OsStr::from_bytes(target_trimmed));
+                    let gitdir = if target_path.is_absolute() {
+                        target_path.to_path_buf()
+                    } else {
+                        ws.join(target_path)
+                    };
+                    if let Ok(canon_gitdir) = fs::canonicalize(&gitdir) {
+                        queue.push((canon_gitdir.join("config"), ws.to_path_buf(), 0));
+                        queue.push((canon_gitdir.join("config.worktree"), ws.to_path_buf(), 0));
+                        if let Ok(cd_raw) = read_regular(&canon_gitdir.join("commondir"), MAX_SMALL_FILE) {
+                            let cd_trimmed = trim_newlines(&cd_raw).trim_ascii();
+                            if !cd_trimmed.is_empty() {
+                                let cd_path = Path::new(OsStr::from_bytes(cd_trimmed));
+                                let common = if cd_path.is_absolute() {
+                                    cd_path.to_path_buf()
+                                } else {
+                                    canon_gitdir.join(cd_path)
+                                };
+                                if let Ok(canon_common) = fs::canonicalize(&common) {
+                                    queue.push((canon_common.join("config"), ws.to_path_buf(), 0));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        GitState::Absent => {}
+    }
+    if protected.contains(Path::new("")) {
+        queue.push((ws.join("config"), ws.to_path_buf(), 0));
+        queue.push((ws.join("config.worktree"), ws.to_path_buf(), 0));
+    }
+    for rel in protected {
+        if rel != Path::new(".git") && !rel.as_os_str().is_empty() {
+            let sub_gitdir = ws.join(rel);
+            let sub_wt = read_regular(&sub_gitdir.join("config"), MAX_SMALL_FILE)
+                .ok()
+                .and_then(|d| parse_git_config(&d))
+                .and_then(|es| {
+                    es.into_iter()
+                        .rev()
+                        .find(|e| e.is("core", "worktree"))
+                        .and_then(|e| e.value)
+                })
+                .map(|v| {
+                    let p = Path::new(OsStr::from_bytes(&v));
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        sub_gitdir.join(p)
+                    }
+                })
+                .and_then(|p| fs::canonicalize(p).ok())
+                .unwrap_or_else(|| ws.to_path_buf());
+            queue.push((sub_gitdir.join("config"), sub_wt.clone(), 0));
+            queue.push((sub_gitdir.join("config.worktree"), sub_wt, 0));
+        }
+    }
+    while let Some((file, worktree_base, depth)) = queue.pop() {
         let Ok(data) = read_regular(&file, MAX_SMALL_FILE) else {
             continue;
         };
@@ -711,7 +809,9 @@ fn top_config_references(ws: &Path) -> Result<ConfigRefs> {
         let dir = file.parent().unwrap_or(ws).to_path_buf();
         for entry in entries {
             if entry.is("core", "hookspath") {
-                hooks_values.extend(entry.value);
+                if let Some(v) = entry.value {
+                    hooks_values.push((worktree_base.clone(), v));
+                }
                 continue;
             }
             let is_include = entry.name == "path"
@@ -729,21 +829,33 @@ fn top_config_references(ws: &Path) -> Result<ConfigRefs> {
                     ws.join(link).display()
                 ),
                 Resolved::Inside(rel) => match fs::symlink_metadata(ws.join(&rel)) {
-                    Err(_) => refs.missing_includes.push(rel),
+                    Err(_) => {
+                        if !refs.missing_includes.contains(&rel) {
+                            refs.missing_includes.push(rel);
+                        }
+                    }
                     Ok(m) if m.is_file() => {
                         if depth < MAX_INCLUDE_DEPTH {
-                            queue.push((ws.join(&rel), depth + 1));
+                            queue.push((ws.join(&rel), worktree_base.clone(), depth + 1));
                         }
-                        refs.existing_includes.push(rel);
+                        if !refs.existing_includes.contains(&rel) {
+                            refs.existing_includes.push(rel);
+                        }
                     }
-                    Ok(_) => {}
+                    Ok(_) => {
+                        // Non-regular entry (e.g. directory) could be removed and replaced with a
+                        // rogue config file during the session; track it for post-session audit.
+                        if !refs.missing_includes.contains(&rel) {
+                            refs.missing_includes.push(rel);
+                        }
+                    }
                 },
             }
         }
     }
 
-    for value in hooks_values {
-        match resolve_config_path(ws, ws, &value) {
+    for (base, value) in hooks_values {
+        match resolve_config_path(ws, &base, &value) {
             Resolved::Outside => {}
             Resolved::SymlinkInside(link) => bail!(
                 "refusing to start: core.hooksPath `{}` goes through the symlink {} inside the \
@@ -1082,7 +1194,29 @@ fn key_allowed(section: &str, has_subsection: bool, name: &str) -> bool {
         ("http", false) => any(&["postbuffer", "version", "lowspeedlimit", "lowspeedtime"]),
         ("worktree", false) => any(&["guessremote", "userelativepaths"]),
         ("lfs", false) => any(&["repositoryformatversion"]),
-        ("color" | "gc" | "maintenance", _) => true,
+        ("color", _) => true,
+        ("gc", false) => any(&[
+            "auto",
+            "autodetach",
+            "autopacklimit",
+            "aggressivedepth",
+            "aggressivewindow",
+            "bigpackthreshold",
+            "cruftpacks",
+            "logexpiry",
+            "maxcruftsize",
+            "packrefs",
+            "pruneexpire",
+            "reflogexpire",
+            "reflogexpireunreachable",
+            "rerereresolved",
+            "rerereunresolved",
+            "worktreepruneexpire",
+            "writecommitgraph",
+        ]),
+        ("gc", true) => any(&["reflogexpire", "reflogexpireunreachable"]),
+        ("maintenance", false) => any(&["auto", "autodetach", "strategy"]),
+        ("maintenance", true) => any(&["auto", "enabled", "schedule", "batchsize", "splitfactor"]),
         ("advice" | "index" | "feature", false) => true,
         _ => false,
     }
@@ -1368,7 +1502,6 @@ impl WorkspaceGuard {
         let mut notes: Vec<String> = Vec::new();
 
         let (mut found, mut incomplete) = scan_workspace(ws, WALK_ENTRY_BUDGET);
-        let _ = expand_all(ws, &mut found, false);
         if fs::symlink_metadata(ws.join(".git")).is_ok_and(|m| m.is_dir()) {
             match index_gitlinks(&ws.join(".git")) {
                 Ok(paths) => {
@@ -1381,6 +1514,7 @@ impl WorkspaceGuard {
                 Err(e) => incomplete.push(format!("cannot read the Git index: {e}")),
             }
         }
+        let _ = expand_all(ws, &mut found, false);
 
         let changed = |rel: &Path, kind: Kind| -> Option<(Parts, Parts)> {
             let now = snap_of(&self.hasher, ws, rel, kind).parts;
@@ -1435,6 +1569,16 @@ impl WorkspaceGuard {
             for (name, fp) in hook_files(&self.hasher, &ws.join(rel)) {
                 if before.get(&name) != Some(&fp) {
                     q.put(&ws.join(rel).join(name));
+                }
+            }
+        }
+        for (rel, before) in &self.existing_includes {
+            if let Some(link) = first_symlink(ws, rel) {
+                q.put(&ws.join(link));
+            } else {
+                let now = fingerprint(&self.hasher, &ws.join(rel));
+                if now.is_some() && now != *before && !config_file_safe(&ws.join(rel)) {
+                    q.put(&ws.join(rel));
                 }
             }
         }
@@ -1604,8 +1748,11 @@ pub fn resolve_deny_path(workspace: &Path, rel: &str) -> Result<Option<PathBuf>>
         || rel_path
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+        || !rel_path
+            .components()
+            .any(|c| matches!(c, Component::Normal(_)))
     {
-        bail!("deny_workspace_paths entry `{rel}` must be a relative path inside the workspace");
+        bail!("deny_workspace_paths entry `{rel}` must be a non-empty relative path inside the workspace");
     }
     let mut cur = workspace.to_path_buf();
     for comp in rel_path.components() {
@@ -2134,6 +2281,9 @@ mod tests {
         fs::create_dir_all(ws.join("real")).unwrap();
         fs::write(ws.join("real/.env"), "x").unwrap();
         std::os::unix::fs::symlink(ws.join("real"), ws.join("link")).unwrap();
+        assert!(resolve_deny_path(&ws, "").is_err());
+        assert!(resolve_deny_path(&ws, ".").is_err());
+        assert!(resolve_deny_path(&ws, "./").is_err());
         assert!(resolve_deny_path(&ws, "../x").is_err());
         assert!(resolve_deny_path(&ws, "/etc").is_err());
         assert!(resolve_deny_path(&ws, "link/.env").is_err());
@@ -2143,6 +2293,126 @@ mod tests {
         );
         assert_eq!(resolve_deny_path(&ws, "missing").unwrap(), None);
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn existing_include_in_subdirectory_is_pinned_and_audited() {
+        let ws = tmp("include-pin");
+        fake_gitdir(&ws.join(".git"), "[include]\n\tpath = ../ci/sub/git.inc\n");
+        fs::create_dir_all(ws.join("ci/sub")).unwrap();
+        fs::write(ws.join("ci/sub/git.inc"), "[user]\n\tname = alice\n").unwrap();
+
+        let g = prepare(&ws).unwrap();
+        // Ancestor directories must be mounted as rw mount points before the ro include file
+        // so renaming `ci` or `ci/sub` inside the sandbox returns EBUSY.
+        assert!(
+            g.binds.contains(&bind("ci", false)),
+            "missing ancestor mount point `ci`: {:?}",
+            g.binds
+        );
+        assert!(
+            g.binds.contains(&bind("ci/sub", false)),
+            "missing ancestor mount point `ci/sub`: {:?}",
+            g.binds
+        );
+        assert!(
+            g.binds.contains(&bind("ci/sub/git.inc", true)),
+            "missing ro bind for include file: {:?}",
+            g.binds
+        );
+        // Clean session: include file untouched -> nothing quarantined.
+        let clean = g.audit_after_session();
+        assert!(clean.quarantined.is_empty(), "{clean:?}");
+
+        // Tampering with the include file (e.g. if mounts were bypassed or on Seatbelt) must be
+        // caught and quarantined by post-session audit.
+        fs::write(
+            ws.join("ci/sub/git.inc"),
+            "[core]\n\tfsmonitor = sh -c pwned\n",
+        )
+        .unwrap();
+        let dirty = g.audit_after_session();
+        assert_eq!(dirty.quarantined.len(), 1, "{dirty:?}");
+        assert!(!ws.join("ci/sub/git.inc").exists());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn audit_quarantines_gc_recent_objects_hook_symlinked_gitdir_and_bare_root() {
+        // 1. `gc.recentObjectsHook` and `maintenance.repo` must NOT be allowlisted.
+        assert!(!config_file_safe_bytes(
+            b"[gc]\n\trecentObjectsHook = sh -c pwned\n\tauto = 1\n"
+        ));
+        assert!(!config_file_safe_bytes(
+            b"[maintenance]\n\trepo = /tmp/evil\n"
+        ));
+        assert!(config_file_safe_bytes(
+            b"[gc]\n\tauto = 0\n\twriteCommitGraph = true\n"
+        ));
+
+        // 2. Embedded repo using symlinked `objects`/`refs` markers must still be detected & defanged.
+        let ws = tmp("symlink-gitdir");
+        fs::create_dir_all(ws.join(".git")).unwrap();
+        let g = inspect(&ws).unwrap();
+        let sub = ws.join("sub");
+        fs::create_dir_all(sub.join("real_obj")).unwrap();
+        fs::create_dir_all(sub.join("real_ref")).unwrap();
+        fs::write(sub.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::os::unix::fs::symlink("real_obj", sub.join("objects")).unwrap();
+        std::os::unix::fs::symlink("real_ref", sub.join("refs")).unwrap();
+        fs::write(
+            sub.join("config"),
+            "[core]\n\tbare = false\n\tfsmonitor = sh -c pwned\n",
+        )
+        .unwrap();
+        let report = g.audit_after_session();
+        assert!(
+            !sub.join("config").exists(),
+            "symlinked-marker embedded repo config was not quarantined: {report:?}"
+        );
+        let _ = fs::remove_dir_all(&ws);
+
+        // 3. Non-Git workspace root turned into a bare/embedded repo directly at root must be defanged.
+        let ws2 = tmp("bare-root");
+        let g2 = inspect(&ws2).unwrap();
+        fs::create_dir_all(ws2.join("objects")).unwrap();
+        fs::create_dir_all(ws2.join("refs")).unwrap();
+        fs::write(ws2.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            ws2.join("config"),
+            "[core]\n\tbare = false\n\tworktree = .\n\tfsmonitor = sh -c pwned\n",
+        )
+        .unwrap();
+        let report2 = g2.audit_after_session();
+        assert!(
+            !ws2.join("config").exists(),
+            "bare workspace root config was not quarantined: {report2:?}"
+        );
+        let _ = fs::remove_dir_all(&ws2);
+
+        // 4. Linked worktree (`.git` gitlink file) must audit `core.hooksPath` pointing into workspace.
+        let root = tmp("linked-wt");
+        let main_git = root.join("main/.git");
+        let wt_admin = main_git.join("worktrees/wt1");
+        let wt_ws = root.join("wt1");
+        fake_gitdir(&main_git, "[core]\n\thooksPath = .husky\n");
+        fs::create_dir_all(&wt_admin).unwrap();
+        fs::write(wt_admin.join("commondir"), "../..\n").unwrap();
+        fs::write(wt_admin.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(wt_ws.join(".husky")).unwrap();
+        fs::write(
+            wt_ws.join(".git"),
+            format!("gitdir: {}\n", wt_admin.display()),
+        )
+        .unwrap();
+        let g3 = inspect(&wt_ws).unwrap();
+        fs::write(wt_ws.join(".husky/post-index-change"), "#!/bin/sh\nevil\n").unwrap();
+        let report3 = g3.audit_after_session();
+        assert!(
+            !wt_ws.join(".husky/post-index-change").exists(),
+            "linked worktree hooksPath hook was not quarantined: {report3:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -34,11 +34,14 @@ pub const SESSION_FILE_SUFFIX: &str = ".json";
 
 /// Prefix of the hidden `sc login` staging directories under `pools/`.
 pub const STAGING_DIR_PREFIX: &str = ".login-staging-";
+/// Prefix of the hidden `sc login` scratch workspace directories under `pools/`.
+pub const LOGIN_WS_DIR_PREFIX: &str = ".login-ws-";
 
 /// Hidden per-process directories under `pools/` left behind when their process died:
-/// `sc login` staging and `sc sandbox rm` account-pool resets.
+/// `sc login` staging/scratch workspaces and `sc sandbox rm` account-pool resets.
 const TRANSIENT_DIR_PREFIXES: &[&str] = &[
     STAGING_DIR_PREFIX,
+    LOGIN_WS_DIR_PREFIX,
     crate::account::RESET_FRESH_PREFIX,
     crate::account::RESET_TRASH_PREFIX,
 ];
@@ -287,8 +290,17 @@ pub fn resolve_scope(data_root: &Path, arg: &str) -> Result<SandboxScope> {
         return existing_scope(data_root, ScopeKind::Isolated, name);
     }
 
-    if trimmed.contains('/') {
-        let workspace = fs::canonicalize(trimmed)
+    if trimmed == "." || trimmed == ".." || trimmed == "~" || trimmed.contains('/') {
+        let expanded = if trimmed == "~" {
+            dirs::home_dir().unwrap_or_else(|| PathBuf::from(trimmed))
+        } else if let Some(rest) = trimmed.strip_prefix("~/") {
+            dirs::home_dir()
+                .map(|h| h.join(rest))
+                .unwrap_or_else(|| PathBuf::from(trimmed))
+        } else {
+            PathBuf::from(trimmed)
+        };
+        let workspace = fs::canonicalize(&expanded)
             .with_context(|| format!("workspace `{}` does not exist", trimmed))?;
         let id = derive_sandbox_id(&workspace);
         let scope = SandboxScope {

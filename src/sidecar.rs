@@ -203,6 +203,10 @@ pub async fn start_sidecar_tagged(
                 .context("sidecar inbound_url missing host")?;
             let port = parsed
                 .port_or_known_default()
+                .or_else(|| match parsed.scheme() {
+                    "socks5" | "socks5h" => Some(1080),
+                    _ => None,
+                })
                 .context("sidecar inbound_url missing port")?;
             (
                 orig_config_path.clone(),
@@ -264,6 +268,7 @@ pub async fn start_sidecar_tagged(
 
     // Wait for the sidecar's local loopback inbound port to accept connections
     let deadline = Instant::now() + Duration::from_millis(cfg.startup_timeout_ms.max(500));
+    let mut poll_ms: u64 = 10;
     loop {
         if let Some(status) = child.try_wait()? {
             if let Some(p) = &temp_config_path {
@@ -299,7 +304,8 @@ pub async fn start_sidecar_tagged(
             );
         }
 
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = (poll_ms * 2).min(50);
     }
 
     Ok(SidecarHandle {
@@ -474,11 +480,19 @@ fn sanitize_sing_box_minimal(
         .unwrap_or_default();
 
     // Also preserve sing-box 1.11+ `endpoints` (e.g. wireguard/tailscale endpoints) if present
-    let endpoints: Vec<serde_json::Value> = obj
+    let mut endpoints: Vec<serde_json::Value> = obj
         .get("endpoints")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+
+    // Drop any dangling per-outbound/endpoint `domain_resolver` references since top-level `dns`
+    // is stripped (avoids sing-box 1.12+ startup failures on missing resolver tags).
+    for item in outbounds.iter_mut().chain(endpoints.iter_mut()) {
+        if let Some(m) = item.as_object_mut() {
+            m.remove("domain_resolver");
+        }
+    }
 
     if outbounds.is_empty() && endpoints.is_empty() {
         bail!("sing-box config contains no `outbounds` or `endpoints`");
@@ -547,10 +561,30 @@ fn sanitize_sing_box_minimal(
                 .map(|(tag, _)| tag.clone())
         })
         .or_else(|| {
-            valid_tags
+            // Skip selector/urltest groups that only contain direct/block members (e.g. ad-block groups).
+            let non_proxy_tags: std::collections::HashSet<&str> = valid_tags
                 .iter()
-                .find(|(_, typ)| matches!(typ.as_str(), "selector" | "urltest"))
-                .map(|(tag, _)| tag.clone())
+                .filter(|(_, typ)| matches!(typ.as_str(), "direct" | "block"))
+                .map(|(tag, _)| tag.as_str())
+                .collect();
+            outbounds
+                .iter()
+                .find_map(|ob| {
+                    let typ = ob.get("type").and_then(|t| t.as_str())?;
+                    if !matches!(typ, "selector" | "urltest") {
+                        return None;
+                    }
+                    let tag = ob.get("tag").and_then(|t| t.as_str())?;
+                    let has_proxy_member = ob
+                        .get("outbounds")
+                        .and_then(|m| m.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_str())
+                                .any(|m| !non_proxy_tags.contains(m))
+                        });
+                    has_proxy_member.then(|| tag.to_string())
+                })
         })
         .or(sb_chain_landing)
         .or_else(|| {
@@ -563,10 +597,11 @@ fn sanitize_sing_box_minimal(
         .context("sing-box config outbounds/endpoints are missing `tag`")?;
     sing_box_forbid_direct(&mut outbounds, &endpoints, &final_tag, notes)?;
 
-    // If bypassing host TUN, bind root dialer outbounds (those without `detour`) to the physical NIC IPv4
+    // If bypassing host TUN, bind root dialer outbounds AND endpoints (those without `detour`)
+    // to the physical NIC IPv4.
     if let Some(ip) = bind_ipv4 {
         let ip_str = ip.to_string();
-        for ob in outbounds.iter_mut() {
+        for ob in outbounds.iter_mut().chain(endpoints.iter_mut()) {
             if let Some(m) = ob.as_object_mut() {
                 let typ = m.get("type").and_then(|t| t.as_str()).unwrap_or("");
                 let has_detour = m
@@ -681,8 +716,30 @@ fn sanitize_mihomo_minimal(
         .as_ref()
         .and_then(|v| v.as_sequence())
         .and_then(|seq| {
+            // Prefer a group that has at least one non-DIRECT/REJECT/COMPATIBLE/PASS member (or dynamic providers).
             seq.iter()
-                .find_map(|g| g.get("name").and_then(|n| n.as_str()).map(String::from))
+                .find_map(|g| {
+                    let name = g.get("name").and_then(|n| n.as_str())?;
+                    let has_dynamic = g.get("use").is_some()
+                        || g.get("include-all").and_then(|v| v.as_bool()).unwrap_or(false)
+                        || g.get("include-all-proxies").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let has_proxy = g
+                        .get("proxies")
+                        .and_then(|p| p.as_sequence())
+                        .is_some_and(|arr| {
+                            arr.iter().filter_map(|v| v.as_str()).any(|m| {
+                                !m.eq_ignore_ascii_case("DIRECT")
+                                    && !m.eq_ignore_ascii_case("REJECT")
+                                    && !m.eq_ignore_ascii_case("COMPATIBLE")
+                                    && !m.eq_ignore_ascii_case("PASS")
+                            })
+                        });
+                    (has_dynamic || has_proxy).then(|| name.to_string())
+                })
+                .or_else(|| {
+                    seq.iter()
+                        .find_map(|g| g.get("name").and_then(|n| n.as_str()).map(String::from))
+                })
         });
 
     // If proxies form a `dialer-proxy` chain without proxy-groups, pick the landing node
@@ -1023,6 +1080,7 @@ fn mihomo_forbid_direct(
     let is_direct = |name: &str| {
         name.eq_ignore_ascii_case("DIRECT")
             || name.eq_ignore_ascii_case("COMPATIBLE")
+            || name.eq_ignore_ascii_case("PASS")
             || direct_proxies.contains(name)
     };
     if is_direct(target) {
@@ -1181,9 +1239,17 @@ fn is_virtual_or_tun_iface(name: &str) -> bool {
         || n.starts_with("br-")
         || n.starts_with("veth")
         || n.starts_with("virbr")
+        || n.starts_with("vnet")
         || n.starts_with("cni")
         || n.starts_with("flannel")
         || n.starts_with("podman")
+        || n.starts_with("lxc")
+        || n.starts_with("incus")
+        || n.starts_with("cali")
+        || n.starts_with("cilium")
+        || n.starts_with("vboxnet")
+        || n.starts_with("vmnet")
+        || n.starts_with("zt")
 }
 
 fn list_interface_ipv4s() -> std::collections::BTreeMap<String, std::net::Ipv4Addr> {

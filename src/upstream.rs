@@ -2,7 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use url::Url;
 
@@ -167,9 +167,9 @@ impl UpstreamDialer {
                     let username = if parsed.username().is_empty() {
                         None
                     } else {
-                        Some(parsed.username().to_string())
+                        Some(percent_decode(parsed.username()))
                     };
-                    let password = parsed.password().map(|p| p.to_string());
+                    let password = parsed.password().map(percent_decode);
                     let label = format!("{}://{}:{}", scheme, host, port);
                     (
                         UpstreamKind::Socks5 {
@@ -187,8 +187,8 @@ impl UpstreamDialer {
                     let auth_header = if !parsed.username().is_empty() {
                         let creds = format!(
                             "{}:{}",
-                            parsed.username(),
-                            parsed.password().unwrap_or("")
+                            percent_decode(parsed.username()),
+                            parsed.password().map(percent_decode).unwrap_or_default()
                         );
                         Some(format!("Basic {}", base64_encode(creds.as_bytes())))
                     } else {
@@ -235,18 +235,28 @@ impl UpstreamDialer {
         target_host: &str,
         target_port: u16,
     ) -> Result<TcpStream, DialError> {
-        if self.block_private_ips
-            && let Ok(ip) = target_host.parse::<IpAddr>()
-            && is_private_or_special_ip(ip)
-        {
-            return Err(DialError::blocked(anyhow!(
-                "blocked private/special IP target: {}",
-                ip
-            )));
+        // Strip IPv6 brackets (`[::1]` from `Url::host_str()`) so bracketed literals cannot bypass
+        // private-IP blocking.
+        let bare_host = strip_ipv6_brackets(target_host);
+        if self.block_private_ips {
+            if let Ok(ip) = bare_host.parse::<IpAddr>()
+                && is_private_or_special_ip(ip)
+            {
+                return Err(DialError::blocked(anyhow!(
+                    "blocked private/special IP target: {}",
+                    ip
+                )));
+            }
+            if is_localhost_name(bare_host) {
+                return Err(DialError::blocked(anyhow!(
+                    "blocked loopback hostname target: {}",
+                    bare_host
+                )));
+            }
         }
 
         match &self.kind {
-            UpstreamKind::Direct => self.connect_direct(target_host, target_port).await,
+            UpstreamKind::Direct => self.connect_direct(bare_host, target_port).await,
             UpstreamKind::Socks5 {
                 host,
                 port,
@@ -260,7 +270,7 @@ impl UpstreamDialer {
                     username.as_deref(),
                     password.as_deref(),
                     *remote_dns,
-                    target_host,
+                    bare_host,
                     target_port,
                 )
                 .await
@@ -274,7 +284,7 @@ impl UpstreamDialer {
                     host,
                     *port,
                     auth_header.as_deref(),
-                    target_host,
+                    bare_host,
                     target_port,
                 )
                 .await
@@ -329,9 +339,10 @@ impl UpstreamDialer {
         proxy_host: &str,
         proxy_port: u16,
     ) -> Result<TcpStream, DialError> {
+        let clean_host = strip_ipv6_brackets(proxy_host);
         let addrs: Vec<SocketAddr> = tokio::time::timeout(
             self.connect_timeout,
-            tokio::net::lookup_host((proxy_host, proxy_port)),
+            tokio::net::lookup_host((clean_host, proxy_port)),
         )
         .await
         .context("upstream proxy DNS timeout")
@@ -472,9 +483,14 @@ impl UpstreamDialer {
             req.extend_from_slice(domain);
         } else {
             // socks5:// local resolution
-            let mut resolved = tokio::net::lookup_host((target_host, target_port))
-                .await
-                .target_err()?;
+            let mut resolved = tokio::time::timeout(
+                self.connect_timeout,
+                tokio::net::lookup_host((target_host, target_port)),
+            )
+            .await
+            .context("DNS lookup timeout for socks5 target")
+            .target_err()?
+            .target_err()?;
             let addr = resolved
                 .next()
                 .context("DNS lookup returned empty for socks5 target")
@@ -503,17 +519,25 @@ impl UpstreamDialer {
         match hdr[3] {
             0x01 => {
                 let mut skip = [0u8; 6];
-                stream.read_exact(&mut skip).await?;
+                tokio::time::timeout(self.connect_timeout, stream.read_exact(&mut skip))
+                    .await
+                    .context("SOCKS5 reply body timeout")??;
             }
             0x03 => {
                 let mut len = [0u8; 1];
-                stream.read_exact(&mut len).await?;
+                tokio::time::timeout(self.connect_timeout, stream.read_exact(&mut len))
+                    .await
+                    .context("SOCKS5 reply domain length timeout")??;
                 let mut skip = vec![0u8; len[0] as usize + 2];
-                stream.read_exact(&mut skip).await?;
+                tokio::time::timeout(self.connect_timeout, stream.read_exact(&mut skip))
+                    .await
+                    .context("SOCKS5 reply domain body timeout")??;
             }
             0x04 => {
                 let mut skip = [0u8; 18];
-                stream.read_exact(&mut skip).await?;
+                tokio::time::timeout(self.connect_timeout, stream.read_exact(&mut skip))
+                    .await
+                    .context("SOCKS5 reply IPv6 body timeout")??;
             }
             atyp => bail!("invalid SOCKS5 reply ATYP: {}", atyp),
         }
@@ -528,6 +552,15 @@ impl UpstreamDialer {
         target_host: &str,
         target_port: u16,
     ) -> Result<TcpStream, DialError> {
+        // Block explicit localhost names before forwarding to an HTTP proxy (never call host
+        // `lookup_host` here, which would break on hosts running Fake-IP DNS in 198.18.0.0/15
+        // and leak sandboxed domain lookups to the host resolver).
+        if self.block_private_ips && is_localhost_name(target_host) {
+            return Err(DialError::blocked(anyhow!(
+                "blocked loopback hostname target: {}",
+                target_host
+            )));
+        }
         let mut stream = self.dial_proxy_host(proxy_host, proxy_port).await?;
         let authority = format_host_port(target_host, target_port);
         let mut req = format!(
@@ -542,12 +575,11 @@ impl UpstreamDialer {
 
         // The proxy answers after dialing the target, so the answer concerns this one target —
         // except for a rejection of our own credentials.
-        let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        tokio::time::timeout(self.connect_timeout, reader.read_line(&mut status_line))
+        // Read response headers directly from `stream` without a `BufReader` so we never
+        // over-read and drop server-speaks-first bytes (e.g. SSH banners) arriving right after `\r\n\r\n`.
+        let status_line = read_http_line_exact(&mut stream, self.connect_timeout, 8192)
             .await
-            .context("HTTP upstream CONNECT timeout")
-            .target_err()?
+            .context("HTTP upstream CONNECT status line failed")
             .target_err()?;
         let parts: Vec<&str> = status_line.split_whitespace().collect();
         if parts.get(1) == Some(&"407") {
@@ -562,15 +594,24 @@ impl UpstreamDialer {
                 status_line.trim()
             )));
         }
-        // Drain response headers
+        // Drain response headers with timeout and line/size caps
+        let mut header_count = 0usize;
         loop {
-            let mut line = String::new();
-            reader.read_line(&mut line).await.target_err()?;
+            header_count += 1;
+            if header_count > 128 {
+                return Err(DialError::target(anyhow!(
+                    "HTTP upstream CONNECT returned too many headers"
+                )));
+            }
+            let line = read_http_line_exact(&mut stream, self.connect_timeout, 8192)
+                .await
+                .context("HTTP upstream CONNECT header failed")
+                .target_err()?;
             if line == "\r\n" || line == "\n" || line.is_empty() {
                 break;
             }
         }
-        Ok(reader.into_inner())
+        Ok(stream)
     }
 
     /// End-to-end health probe: dials `target` (`host:port` of a TLS server) through the
@@ -612,22 +653,31 @@ impl UpstreamDialer {
 
         let mut stream = self.connect(host, port).await?;
         let req = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: sandbox-claude\r\nConnection: close\r\n\r\n",
+            "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
             path, host
         );
         stream.write_all(req.as_bytes()).await?;
 
         let mut raw = Vec::new();
-        tokio::time::timeout(self.connect_timeout, stream.read_to_end(&mut raw))
-            .await
-            .context("egress IP check timeout")??;
-        let text = String::from_utf8_lossy(&raw);
-        let body = text
-            .split("\r\n\r\n")
-            .nth(1)
-            .or_else(|| text.split("\n\n").nth(1))
-            .context("malformed HTTP response from egress IP service")?
-            .trim();
+        tokio::time::timeout(
+            self.connect_timeout,
+            tokio::io::AsyncReadExt::take(&mut stream, 64 * 1024).read_to_end(&mut raw),
+        )
+        .await
+        .context("egress IP check timeout")??;
+        let (hdr_end, body_start) = find_http_header_end(&raw)
+            .context("malformed HTTP response from egress IP service")?;
+        let hdrs = String::from_utf8_lossy(&raw[..hdr_end]);
+        let raw_body = &raw[body_start..];
+        let is_chunked = hdrs
+            .lines()
+            .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+        let decoded = if is_chunked {
+            decode_http_chunked_bytes(raw_body)
+        } else {
+            String::from_utf8_lossy(raw_body).into_owned()
+        };
+        let body = decoded.trim();
         let ip: IpAddr = body
             .parse()
             .with_context(|| format!("egress IP service returned non-IP payload: {:?}", body))?;
@@ -665,9 +715,112 @@ pub fn split_host_port(authority: &str, default_port: u16) -> Result<(String, u1
     }
 }
 
+pub fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+fn is_localhost_name(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    h == "localhost"
+        || h.ends_with(".localhost")
+        || h == "ip6-localhost"
+        || h == "ip6-loopback"
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(val) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn read_http_line_exact(
+    stream: &mut TcpStream,
+    timeout: Duration,
+    max_len: usize,
+) -> Result<String> {
+    let read_fut = async {
+        let mut buf = Vec::with_capacity(128);
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stream.read(&mut byte).await?;
+            if n == 0 {
+                break;
+            }
+            buf.push(byte[0]);
+            if byte[0] == b'\n' {
+                break;
+            }
+            if buf.len() > max_len {
+                anyhow::bail!("HTTP response line exceeds {} bytes", max_len);
+            }
+        }
+        Ok::<String, anyhow::Error>(String::from_utf8_lossy(&buf).into_owned())
+    };
+    tokio::time::timeout(timeout, read_fut)
+        .await
+        .context("HTTP response timeout")?
+}
+
+fn find_http_header_end(raw: &[u8]) -> Option<(usize, usize)> {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((pos, pos + 4));
+    }
+    if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+        return Some((pos, pos + 2));
+    }
+    None
+}
+
+fn decode_http_chunked_bytes(body: &[u8]) -> String {
+    let mut out = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        let Some((line_end, after_idx)) = rest
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .map(|p| (p, p + 2))
+            .or_else(|| rest.iter().position(|&b| b == b'\n').map(|p| (p, p + 1)))
+        else {
+            break;
+        };
+        let size_line = String::from_utf8_lossy(&rest[..line_end]);
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        let after = &rest[after_idx..];
+        if size == 0 || after.len() < size {
+            break;
+        }
+        out.extend_from_slice(&after[..size]);
+        let rem = &after[size..];
+        rest = rem
+            .strip_prefix(b"\r\n")
+            .or_else(|| rem.strip_prefix(b"\n"))
+            .unwrap_or(rem);
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn is_private_or_special_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let o = v4.octets();
             v4.is_private()
                 || v4.is_loopback()
                 || v4.is_link_local()
@@ -676,13 +829,43 @@ pub fn is_private_or_special_ip(ip: IpAddr) -> bool {
                 || v4.is_unspecified()
                 || v4.is_multicast()
                 || is_cgnat_v4(v4)
+                || o[0] == 0 // 0.0.0.0/8 ("this network")
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 (benchmarking / Fake-IP)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 (IETF protocol)
+                || o[0] >= 240 // 240.0.0.0/4 (reserved)
         }
         IpAddr::V6(v6) => {
+            let s = v6.segments();
+            // IPv4-compatible `::/96` (non-zero, non-::1)
+            let is_v4_compat = s[0..6] == [0, 0, 0, 0, 0, 0] && !(s[6] == 0 && s[7] <= 1);
+            // NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`
+            let is_nat64 = (s[0] == 0x0064 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0])
+                || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001);
+            // 6to4 `2002::/16` (check embedded IPv4)
+            let is_private_6to4 = s[0] == 0x2002 && {
+                let embedded = Ipv4Addr::new(
+                    (s[1] >> 8) as u8,
+                    s[1] as u8,
+                    (s[2] >> 8) as u8,
+                    s[2] as u8,
+                );
+                is_private_or_special_ip(IpAddr::V4(embedded))
+            };
+            // Teredo `2001:0000::/32`, documentation `2001:db8::/32`, deprecated site-local `fec0::/10`
+            let is_teredo = s[0] == 0x2001 && s[1] == 0x0000;
+            let is_doc_v6 = s[0] == 0x2001 && s[1] == 0x0db8;
+            let is_site_local = (s[0] & 0xffc0) == 0xfec0;
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
                 || is_unique_local_v6(v6)
                 || is_link_local_v6(v6)
+                || is_v4_compat
+                || is_nat64
+                || is_private_6to4
+                || is_teredo
+                || is_doc_v6
+                || is_site_local
                 || v6
                     .to_ipv4_mapped()
                     .map(|v4| is_private_or_special_ip(IpAddr::V4(v4)))
@@ -785,9 +968,42 @@ mod tests {
         assert!(is_private_or_special_ip("10.0.0.1".parse().unwrap()));
         assert!(is_private_or_special_ip("192.168.1.10".parse().unwrap()));
         assert!(is_private_or_special_ip("169.254.169.254".parse().unwrap()));
+        assert!(is_private_or_special_ip("0.0.0.1".parse().unwrap()));
+        assert!(is_private_or_special_ip("198.18.0.1".parse().unwrap()));
+        assert!(is_private_or_special_ip("240.0.0.1".parse().unwrap()));
         assert!(is_private_or_special_ip("::1".parse().unwrap()));
+        assert!(is_private_or_special_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_private_or_special_ip("::127.0.0.1".parse().unwrap()));
+        assert!(is_private_or_special_ip("64:ff9b::127.0.0.1".parse().unwrap()));
+        assert!(is_private_or_special_ip("2002:7f00:0001::1".parse().unwrap()));
+        assert!(is_private_or_special_ip("fec0::1".parse().unwrap()));
         assert!(!is_private_or_special_ip("1.1.1.1".parse().unwrap()));
         assert!(!is_private_or_special_ip("160.79.104.10".parse().unwrap()));
+        assert!(!is_private_or_special_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn blocks_bracketed_ipv6_private_literals_and_decodes_upstream_creds() {
+        let mut d = dialer("");
+        d.block_private_ips = true;
+        assert_eq!(failure_of(&d, "[::1]", 8080).await, DialFailure::Blocked);
+        assert_eq!(
+            failure_of(&d, "[::ffff:127.0.0.1]", 8080).await,
+            DialFailure::Blocked
+        );
+
+        let parsed =
+            UpstreamDialer::from_config("socks5h://user%40x:p%3Ass%2F1@127.0.0.1:1080", "", true)
+                .unwrap();
+        match parsed.kind {
+            UpstreamKind::Socks5 {
+                username, password, ..
+            } => {
+                assert_eq!(username.as_deref(), Some("user@x"));
+                assert_eq!(password.as_deref(), Some("p:ss/1"));
+            }
+            other => panic!("unexpected kind: {other:?}"),
+        }
     }
     #[derive(Clone, Copy)]
     enum AfterConnect {
@@ -858,6 +1074,7 @@ mod tests {
     }
 
     async fn fake_http_proxy(status_line: &'static str) -> u16 {
+        use tokio::io::{AsyncBufReadExt, BufReader};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -936,5 +1153,40 @@ mod tests {
         let healthy = fake_socks5(0x00, true, AfterConnect::ServerHello).await;
         let d = dialer(&format!("socks5h://u:p@127.0.0.1:{healthy}"));
         d.probe_target("api.anthropic.com:443").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_connect_preserves_server_speaks_first_banner() {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(s);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            // Send 200 headers AND the remote server's SSH banner in the exact same write!
+            let payload = b"HTTP/1.1 200 Connection Established\r\nProxy-Agent: test\r\n\r\nSSH-2.0-OpenSSH_9.9\r\n";
+            reader.get_mut().write_all(payload).await.unwrap();
+        });
+
+        let d = dialer(&format!("http://127.0.0.1:{port}"));
+        let mut stream = d.connect("github.com", 22).await.unwrap();
+        let mut banner = [0u8; 21];
+        stream.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"SSH-2.0-OpenSSH_9.9\r\n");
+    }
+
+    #[test]
+    fn decode_chunked_handles_multibyte_utf8_without_panicking() {
+        // Multi-byte UTF-8 character split mid-codepoint across two chunks (2 + 1 bytes).
+        let raw = b"2\r\n\xe4\xb8\r\n1\r\n\xad\r\n0\r\n\r\n";
+        assert_eq!(decode_http_chunked_bytes(raw), "中");
+        let ip_chunked = b"7\r\n1.2.3.4\r\n0\r\n\r\n";
+        assert_eq!(decode_http_chunked_bytes(ip_chunked), "1.2.3.4");
     }
 }

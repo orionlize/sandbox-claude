@@ -1,7 +1,9 @@
-use crate::config::{Config, KillSwitchConfig, NetworkMode, SandboxNetStack, load_config};
+use crate::config::{
+    Config, KillSwitchConfig, NetworkMode, SandboxNetStack, TunPreflightMode, load_config,
+};
 use crate::control::{
-    ControlRequest, DaemonEndpoint, SessionMeta, count_active_shared_clients, pid_is_alive,
-    send_control_request, start_control_server,
+    ControlRequest, DaemonEndpoint, SessionMeta, SessionStatus, count_active_shared_clients,
+    pid_is_alive, send_control_request, start_control_server,
 };
 use crate::killswitch::KillSwitch;
 use crate::paths::GatePaths;
@@ -34,13 +36,33 @@ pub fn daemon_log_file(logs_dir: &Path) -> PathBuf {
     logs_dir.join("daemon.log")
 }
 
-/// Deterministic FNV-1a fingerprint of the effective `[network]` configuration.
+/// Deterministic FNV-1a fingerprint of the effective `[network]` configuration,
+/// including sidecar config file contents and `hide_sandbox_markers`.
 pub fn network_config_fingerprint(cfg: &Config) -> String {
-    let serialized = serde_json::to_string(&cfg.network).unwrap_or_default();
+    // Per-session forward ports / bind address live on the host side of each session; only
+    // whether the netns serves the forward socket at all is a property of the daemon.
+    let mut net = cfg.network.clone();
+    net.port_forward.ports.clear();
+    net.port_forward.bind.clear();
+    // Client-side preflight policy does not affect the shared daemon itself.
+    net.tun.preflight = TunPreflightMode::Auto;
+    let serialized = serde_json::to_string(&net).unwrap_or_default();
     let mut hash: u64 = 0xcbf29ce484222325;
-    for b in serialized.as_bytes() {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    feed(serialized.as_bytes());
+    let hide_markers = cfg.privacy.enabled && cfg.privacy.hide_sandbox_markers;
+    feed(&[hide_markers as u8]);
+    if cfg.network.sidecar.enabled && !cfg.network.sidecar.config.trim().is_empty() {
+        let sc_path = crate::sidecar::expand_tilde(&cfg.network.sidecar.config);
+        if let Ok(content) = fs::read(&sc_path) {
+            feed(b"\0sidecar:");
+            feed(&content);
+        }
     }
     format!("{:016x}", hash)
 }
@@ -99,13 +121,25 @@ pub async fn ensure_shared_daemon(
     run_dir: &Path,
     logs_dir: &Path,
 ) -> Result<DaemonEndpoint> {
+    let (ep, _status) = ensure_shared_daemon_with_status(cfg, cfg_path, run_dir, logs_dir).await?;
+    Ok(ep)
+}
+
+/// Same as [`ensure_shared_daemon`], also returning the `SessionStatus` snapshot already included
+/// in the `Endpoint` RPC response so callers avoid an extra round-trip to `daemon-ctl.sock`.
+pub async fn ensure_shared_daemon_with_status(
+    cfg: &Config,
+    cfg_path: &Path,
+    run_dir: &Path,
+    logs_dir: &Path,
+) -> Result<(DaemonEndpoint, Option<SessionStatus>)> {
     let _lock = FlockGuard::acquire(run_dir)?;
     let ctl_sock = daemon_ctl_socket(run_dir);
     let expected_fp = network_config_fingerprint(cfg);
 
-    if let Some(ep) = query_live_daemon_endpoint(run_dir).await {
+    if let Some((ep, status)) = query_live_daemon_endpoint_with_status(run_dir).await {
         if ep.config_fingerprint == expected_fp {
-            return Ok(ep);
+            return Ok((ep, status));
         }
         let active_clients = count_active_shared_clients(run_dir);
         if active_clients == 0 {
@@ -115,13 +149,26 @@ pub async fn ensure_shared_daemon(
                 "[sandbox-claude] note: reusing active shared egress daemon ({} running sandbox(es)); run `sc net restart` after closing them to apply updated network config.",
                 active_clients
             );
-            return Ok(ep);
+            return Ok((ep, status));
         }
+    }
+
+    // Clean up any half-dead previous daemon before spawning a replacement so its teardown
+    // cannot unlink the new daemon's sockets/PID file.
+    if daemon_pid_file(run_dir).exists() || ctl_sock.exists() {
+        let _ = stop_shared_daemon_unlocked(run_dir).await;
     }
 
     // Spawn detached `sandbox-claude --config <cfg_path> __net-daemon`
     fs::create_dir_all(run_dir)?;
     fs::create_dir_all(logs_dir)?;
+    // Ensure private permissions on run_dir / logs_dir even if `sc net up` runs before `ensure_layout`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(run_dir, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(logs_dir, fs::Permissions::from_mode(0o700));
+    }
     let log_path = daemon_log_file(logs_dir);
     let log_out = OpenOptions::new()
         .create(true)
@@ -133,10 +180,11 @@ pub async fn ensure_shared_daemon(
     let self_exe = std::env::current_exe()
         .and_then(fs::canonicalize)
         .context("failed to resolve sandbox-claude binary path")?;
+    let canonical_cfg = fs::canonicalize(cfg_path).unwrap_or_else(|_| cfg_path.to_path_buf());
 
     let mut cmd = tokio::process::Command::new(&self_exe);
     cmd.arg("--config")
-        .arg(cfg_path)
+        .arg(&canonical_cfg)
         .arg("__net-daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log_out))
@@ -153,18 +201,20 @@ pub async fn ensure_shared_daemon(
         .spawn()
         .context("failed to spawn shared egress daemon (`__net-daemon`)")?;
 
+    // Account for sidecar startup + initial TLS probe budget (up to 30s) + tun-holder startup (5s).
     let timeout_ms = if cfg.network.sidecar.enabled {
-        cfg.network.sidecar.startup_timeout_ms.max(2000) + 5000
+        cfg.network.sidecar.startup_timeout_ms.max(2000) + 35_000
     } else {
-        8000
+        35_000
     };
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut poll_ms: u64 = 10;
 
     loop {
         if let Ok(resp) = send_control_request(&ctl_sock, &ControlRequest::Endpoint).await {
             if resp.ok {
                 if let Some(ep) = resp.endpoint {
-                    return Ok(ep);
+                    return Ok((ep, resp.status));
                 }
             }
         }
@@ -178,6 +228,9 @@ pub async fn ensure_shared_daemon(
             );
         }
         if Instant::now() >= deadline {
+            // Prevent duplicate racing daemons on retry by killing the timed-out child first.
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
             let tail = read_log_tail(&log_path, 25);
             bail!(
                 "timed out waiting for shared egress daemon to become ready.\nLog ({}):\n{}",
@@ -185,11 +238,20 @@ pub async fn ensure_shared_daemon(
                 tail
             );
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = (poll_ms * 2).min(50);
     }
 }
 
 pub async fn query_live_daemon_endpoint(run_dir: &Path) -> Option<DaemonEndpoint> {
+    query_live_daemon_endpoint_with_status(run_dir)
+        .await
+        .map(|(ep, _)| ep)
+}
+
+pub async fn query_live_daemon_endpoint_with_status(
+    run_dir: &Path,
+) -> Option<(DaemonEndpoint, Option<SessionStatus>)> {
     let ctl_sock = daemon_ctl_socket(run_dir);
     if !ctl_sock.exists() {
         return None;
@@ -205,7 +267,7 @@ pub async fn query_live_daemon_endpoint(run_dir: &Path) -> Option<DaemonEndpoint
                     return None;
                 }
             }
-            return Some(ep);
+            return Some((ep, resp.status));
         }
     }
     None
@@ -241,9 +303,18 @@ async fn stop_shared_daemon_unlocked(run_dir: &Path) -> Result<bool> {
                 unsafe {
                     libc::kill(p as libc::pid_t, libc::SIGTERM);
                 }
-                let deadline2 = Instant::now() + Duration::from_secs(1);
+                let deadline2 = Instant::now() + Duration::from_millis(1500);
                 while pid_is_alive(p) && Instant::now() < deadline2 {
                     tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                if pid_is_alive(p) {
+                    unsafe {
+                        libc::kill(p as libc::pid_t, libc::SIGKILL);
+                    }
+                    let deadline3 = Instant::now() + Duration::from_millis(500);
+                    while pid_is_alive(p) && Instant::now() < deadline3 {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
                 }
             }
         }
@@ -251,15 +322,23 @@ async fn stop_shared_daemon_unlocked(run_dir: &Path) -> Result<bool> {
 
     let _ = fs::remove_file(&ctl_sock);
     let _ = fs::remove_file(&pid_path);
+    let _ = fs::remove_file(crate::port_forward::shared_forward_socket(run_dir));
     Ok(existed)
 }
 
-struct ManagedEgressState {
+struct ImmutableDaemonSettings {
+    active_stack: SandboxNetStack,
+    tun: crate::config::TunConfig,
+    port_forward_enabled: bool,
+    killswitch_enabled: bool,
+    watch_host_network: bool,
+}
+
+struct EgressMeta {
     cfg: Config,
-    sidecar: Option<SidecarHandle>,
+    startup_immutable: ImmutableDaemonSettings,
     reload_seq: u64,
     config_fingerprint: String,
-    active_stack: SandboxNetStack,
 }
 
 /// Manages live hot-restart and hot-reload of the shared Sidecar / UpstreamDialer / ProxyPolicy
@@ -271,7 +350,14 @@ pub struct EgressManager {
     daemon_pid: u32,
     shared_dialer: SharedDialer,
     shared_policy: SharedPolicy,
-    state: tokio::sync::Mutex<ManagedEgressState>,
+    killswitch: Arc<KillSwitch>,
+    /// Serializes slow async operations (sidecar restart, hot-reload, shutdown).
+    op_lock: tokio::sync::Mutex<()>,
+    /// Short-held metadata lock (NEVER held across `.await`) so `Endpoint` and `Status` RPCs
+    /// always respond immediately even while a reload or sidecar restart is in flight.
+    meta: std::sync::RwLock<EgressMeta>,
+    /// Short-held sidecar handle lock (NEVER held across `.await`).
+    sidecar: std::sync::Mutex<Option<SidecarHandle>>,
 }
 
 impl EgressManager {
@@ -285,9 +371,17 @@ impl EgressManager {
         sidecar: Option<SidecarHandle>,
         shared_dialer: SharedDialer,
         shared_policy: SharedPolicy,
+        killswitch: Arc<KillSwitch>,
         active_stack: SandboxNetStack,
     ) -> Arc<Self> {
         let fp = network_config_fingerprint(&cfg);
+        let startup_immutable = ImmutableDaemonSettings {
+            active_stack,
+            tun: cfg.network.tun.clone(),
+            port_forward_enabled: cfg.network.port_forward.enabled,
+            killswitch_enabled: cfg.network.killswitch.enabled,
+            watch_host_network: cfg.network.killswitch.watch_host_network,
+        };
         Arc::new(Self {
             cfg_path,
             run_dir,
@@ -295,62 +389,95 @@ impl EgressManager {
             daemon_pid,
             shared_dialer,
             shared_policy,
-            state: tokio::sync::Mutex::new(ManagedEgressState {
+            killswitch,
+            op_lock: tokio::sync::Mutex::new(()),
+            meta: std::sync::RwLock::new(EgressMeta {
                 cfg,
-                sidecar,
+                startup_immutable,
                 reload_seq: 1,
                 config_fingerprint: fp,
-                active_stack,
             }),
+            sidecar: std::sync::Mutex::new(sidecar),
         })
     }
 
     /// Returns true if a configured sidecar process has unexpectedly exited.
     pub async fn is_sidecar_dead(&self) -> bool {
-        let mut st = self.state.lock().await;
-        if !st.cfg.network.sidecar.enabled {
+        let enabled = self
+            .meta
+            .read()
+            .map(|m| m.cfg.network.sidecar.enabled)
+            .unwrap_or(false);
+        if !enabled {
             return false;
         }
-        match st.sidecar.as_mut() {
+        let mut sc = match self.sidecar.lock() {
+            Ok(g) => g,
+            Err(_) => return true,
+        };
+        match sc.as_mut() {
             Some(h) => !h.is_alive(),
             None => true,
         }
     }
 
     pub async fn has_sidecar(&self) -> bool {
-        let st = self.state.lock().await;
-        st.cfg.network.sidecar.enabled
+        self.meta
+            .read()
+            .map(|m| m.cfg.network.sidecar.enabled)
+            .unwrap_or(false)
     }
 
     pub async fn current_fingerprint(&self) -> String {
-        self.state.lock().await.config_fingerprint.clone()
+        self.meta
+            .read()
+            .map(|m| m.config_fingerprint.clone())
+            .unwrap_or_default()
     }
 
     pub async fn current_mode(&self) -> NetworkMode {
-        self.state.lock().await.cfg.network.mode
+        self.meta
+            .read()
+            .map(|m| m.cfg.network.mode)
+            .unwrap_or(NetworkMode::Open)
     }
 
     pub async fn current_killswitch_cfg(&self) -> KillSwitchConfig {
-        self.state.lock().await.cfg.network.killswitch.clone()
+        self.meta
+            .read()
+            .map(|m| m.cfg.network.killswitch.clone())
+            .unwrap_or_default()
     }
 
     /// Ensures the configured sidecar is alive; if dead or `force_restart == true`,
     /// starts a fresh sidecar on a new ephemeral loopback port, atomically swaps Gate's
     /// `SharedDialer`, and then tears down the old sidecar — leaving `tun0` 100% untouched.
     pub async fn ensure_sidecar_healthy_or_restart(&self, force_restart: bool) -> Result<bool> {
-        let mut st = self.state.lock().await;
-        if !st.cfg.network.sidecar.enabled {
-            return Ok(false);
-        }
-        let alive = st.sidecar.as_mut().map(|h| h.is_alive()).unwrap_or(false);
+        let _op = self.op_lock.lock().await;
+        let (sidecar_cfg, bind_interface, block_private_ips, next_seq) = {
+            let meta = self.meta.read().map_err(|_| anyhow::anyhow!("egress meta lock poisoned"))?;
+            if !meta.cfg.network.sidecar.enabled {
+                return Ok(false);
+            }
+            (
+                meta.cfg.network.sidecar.clone(),
+                meta.cfg.network.bind_interface.clone(),
+                meta.cfg.network.block_private_ips,
+                meta.reload_seq.saturating_add(1),
+            )
+        };
+        let alive = self
+            .sidecar
+            .lock()
+            .map(|mut sc| sc.as_mut().map(|h| h.is_alive()).unwrap_or(false))
+            .unwrap_or(false);
         if alive && !force_restart {
             return Ok(false);
         }
 
-        let next_seq = st.reload_seq.saturating_add(1);
         let tag = format!("{}-{}", self.daemon_pid, next_seq);
         let new_handle = start_sidecar_tagged(
-            &st.cfg.network.sidecar,
+            &sidecar_cfg,
             &self.run_dir,
             &self.logs_dir,
             &tag,
@@ -360,25 +487,29 @@ impl EgressManager {
 
         let mut dialer_val = UpstreamDialer::from_config(
             &new_handle.upstream_url,
-            &st.cfg.network.bind_interface,
-            st.cfg.network.block_private_ips,
+            &bind_interface,
+            block_private_ips,
         )?;
         dialer_val.raw_label = new_handle.label();
+        let display_url = new_handle.display_url.clone();
 
         self.shared_dialer.swap(Arc::new(dialer_val));
-        st.reload_seq = next_seq;
-        let old_handle = st.sidecar.replace(new_handle);
+        self.killswitch.clear_e2e_verified();
+        if let Ok(mut meta) = self.meta.write() {
+            meta.reload_seq = next_seq;
+        }
+        let old_handle = self
+            .sidecar
+            .lock()
+            .ok()
+            .and_then(|mut sc| sc.replace(new_handle));
 
         eprintln!(
             "[sandbox-claude-daemon] hot-restarted sidecar `{}` -> {} (tun0 untouched)",
-            st.cfg.network.sidecar.engine,
-            st.sidecar
-                .as_ref()
-                .map(|h| h.display_url.as_str())
-                .unwrap_or("")
+            sidecar_cfg.engine,
+            display_url
         );
 
-        drop(st);
         if let Some(old) = old_handle {
             old.shutdown().await;
         }
@@ -389,9 +520,19 @@ impl EgressManager {
     /// `SharedDialer` and `SharedPolicy`, and shuts down old sidecar — keeping `tun0` alive for all sandboxes!
     pub async fn reload_from_disk(&self) -> Result<String> {
         let (new_cfg, _) = load_config(Some(&self.cfg_path))?;
-        let mut st = self.state.lock().await;
+        // Fail-closed: never hot-reload a running egress daemon into direct/unconfigured egress.
+        new_cfg.network.validate_tun_configured().context(
+            "refusing to hot-reload into unconfigured or direct egress (previous egress kept active; use `sc net cut` or `sc net down` to disconnect)",
+        )?;
+        let _op = self.op_lock.lock().await;
 
-        let next_seq = st.reload_seq.saturating_add(1);
+        let (next_seq, active_stack) = {
+            let meta = self.meta.read().map_err(|_| anyhow::anyhow!("egress meta lock poisoned"))?;
+            (
+                meta.reload_seq.saturating_add(1),
+                meta.startup_immutable.active_stack,
+            )
+        };
         let new_sidecar = if new_cfg.network.sidecar.enabled {
             let tag = format!("{}-{}", self.daemon_pid, next_seq);
             let h = start_sidecar_tagged(
@@ -430,31 +571,76 @@ impl EgressManager {
             required_auth_token: prev_policy.required_auth_token.clone(),
             required_socks_password: prev_policy.required_socks_password.clone(),
             egress_log_path: prev_policy.egress_log_path.clone(),
+            hide_sandbox_markers: new_cfg.privacy.enabled && new_cfg.privacy.hide_sandbox_markers,
         });
 
-        let stack_note = if new_cfg.network.stack != st.active_stack && cfg!(target_os = "linux") {
+        let stack_note = if new_cfg.network.stack != active_stack && cfg!(target_os = "linux") {
             format!(
                 " (note: stack changed {} -> {}; run `sc net restart` when ready to switch stack)",
-                st.active_stack, new_cfg.network.stack
+                active_stack, new_cfg.network.stack
             )
         } else {
             String::new()
         };
 
-        self.shared_dialer.swap(Arc::new(dialer_val));
-        self.shared_policy.swap(new_policy);
+        let new_dialer_arc = Arc::new(dialer_val);
+        let pin_ip = new_cfg.network.killswitch.pin_egress_ip;
+        let check_url = new_cfg.network.killswitch.egress_check_url.clone();
 
-        st.reload_seq = next_seq;
-        st.config_fingerprint = network_config_fingerprint(&new_cfg);
-        st.cfg = new_cfg;
-        let old_sidecar = std::mem::replace(&mut st.sidecar, new_sidecar);
+        // When `pin_egress_ip` is enabled, verify and obtain the new egress IP BEFORE swapping
+        // live egress so a failing proxy cannot silently disable IP-drift protection.
+        let refreshed_pin = if pin_ip {
+            match new_dialer_arc.fetch_egress_ip(&check_url).await {
+                Ok(ip) => Some(ip),
+                Err(e) => {
+                    if let Some(sc) = new_sidecar {
+                        sc.shutdown().await;
+                    }
+                    return Err(e).context(
+                        "hot-reload failed to fetch new egress IP for `pin_egress_ip = true` (previous egress kept active)",
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        self.shared_dialer.swap(Arc::clone(&new_dialer_arc));
+        self.shared_policy.swap(new_policy);
+        let pin_verified = refreshed_pin.is_some();
+        self.killswitch.set_pinned_egress_ip(refreshed_pin);
+        if pin_verified {
+            self.killswitch.record_e2e_verified();
+        } else {
+            self.killswitch.clear_e2e_verified();
+        }
+
+        // Preserve non-hot-reloadable daemon startup settings in the stored fingerprint across
+        // repeated reloads so `ensure_shared_daemon` still recycles an idle daemon if changed.
+        if let Ok(mut meta) = self.meta.write() {
+            let mut fp_cfg = new_cfg.clone();
+            fp_cfg.network.stack = meta.startup_immutable.active_stack;
+            fp_cfg.network.tun = meta.startup_immutable.tun.clone();
+            fp_cfg.network.port_forward.enabled = meta.startup_immutable.port_forward_enabled;
+            fp_cfg.network.killswitch.enabled = meta.startup_immutable.killswitch_enabled;
+            fp_cfg.network.killswitch.watch_host_network =
+                meta.startup_immutable.watch_host_network;
+
+            meta.reload_seq = next_seq;
+            meta.config_fingerprint = network_config_fingerprint(&fp_cfg);
+            meta.cfg = new_cfg;
+        }
+        let old_sidecar = self
+            .sidecar
+            .lock()
+            .ok()
+            .and_then(|mut sc| std::mem::replace(&mut *sc, new_sidecar));
 
         eprintln!(
             "[sandbox-claude-daemon] hot-reloaded egress -> {} (tun0 untouched)",
             new_label
         );
 
-        drop(st);
         if let Some(old) = old_sidecar {
             old.shutdown().await;
         }
@@ -466,10 +652,8 @@ impl EgressManager {
     }
 
     pub async fn shutdown_sidecar(&self) {
-        let old = {
-            let mut st = self.state.lock().await;
-            st.sidecar.take()
-        };
+        let _op = self.op_lock.lock().await;
+        let old = self.sidecar.lock().ok().and_then(|mut sc| sc.take());
         if let Some(sc) = old {
             sc.shutdown().await;
         }
@@ -554,6 +738,7 @@ pub async fn run_net_daemon_forever(
         required_auth_token: required_auth_header,
         required_socks_password: raw_proxy_token.clone(),
         egress_log_path: paths.egress_log_path(),
+        hide_sandbox_markers: cfg.privacy.enabled && cfg.privacy.hide_sandbox_markers,
     }));
 
     let egress_mgr = EgressManager::new(
@@ -565,18 +750,12 @@ pub async fn run_net_daemon_forever(
         sidecar_handle,
         shared_dialer.clone(),
         shared_policy.clone(),
+        Arc::clone(&killswitch),
         cfg.network.stack,
     );
 
-    let watchdog_handle = start_watchdog(
-        cfg.network.killswitch.clone(),
-        shared_dialer.clone(),
-        Arc::clone(&killswitch),
-        Some(Arc::clone(&egress_mgr)),
-    )
-    .await;
-
-    // 2. Start ONE shared Gate proxy
+    // 2. Start ONE shared Gate proxy before overlapping watchdog arming with `__tun-holder` boot.
+    //    `daemon-ctl.sock` is not bound until both finish, so no sandbox can attach early.
     let proxy_handle = if cfg!(target_os = "linux") {
         let sock_path = paths.run_dir.join("shared-proxy.sock");
         start_unix_proxy(
@@ -595,79 +774,115 @@ pub async fn run_net_daemon_forever(
         .await?
     };
 
-    // 3. On Linux TUN mode: spawn ONE persistent `__tun-holder` owning the shared `tun0` netns
-    let mut tun_holder_child: Option<tokio::process::Child> = None;
-    let mut tun_holder_pid: Option<u32> = None;
-    let mut resolv_conf_path: Option<PathBuf> = None;
+    // 3. Concurrently run initial watchdog arming (remote TLS probe) AND spawn the Linux
+    //    persistent `__tun-holder` owning the shared `tun0` netns so cold startup does not pay
+    //    both latencies serially.
+    let watchdog_fut = async {
+        Ok::<_, anyhow::Error>(
+            start_watchdog(
+                cfg.network.killswitch.clone(),
+                shared_dialer.clone(),
+                Arc::clone(&killswitch),
+                Some(Arc::clone(&egress_mgr)),
+            )
+            .await,
+        )
+    };
 
-    #[cfg(target_os = "linux")]
-    if cfg.network.stack == SandboxNetStack::Tun {
-        use std::os::unix::fs::PermissionsExt;
+    let tun_fut = async {
+        let mut tun_holder_child: Option<tokio::process::Child> = None;
+        let mut tun_holder_pid: Option<u32> = None;
+        let mut resolv_conf_path: Option<PathBuf> = None;
 
-        let gate_sock = proxy_handle
-            .unix_socket
-            .as_ref()
-            .context("shared TUN daemon requires Gate Unix socket")?;
-        let self_exe = std::env::current_exe()
-            .and_then(fs::canonicalize)
-            .context("failed to resolve sandbox-claude binary path")?;
-        let real_uid = unsafe { libc::geteuid() };
-        let real_gid = unsafe { libc::getegid() };
-        let tun = &cfg.network.tun;
+        #[cfg(target_os = "linux")]
+        if cfg.network.stack == SandboxNetStack::Tun {
+            use std::os::unix::fs::PermissionsExt;
 
-        let rpath = paths.run_dir.join("resolv-shared.conf");
-        fs::write(&rpath, format!("nameserver {}\n", tun.gateway))?;
-        let _ = fs::set_permissions(&rpath, fs::Permissions::from_mode(0o644));
-        resolv_conf_path = Some(rpath);
+            let gate_sock = proxy_handle
+                .unix_socket
+                .as_ref()
+                .context("shared TUN daemon requires Gate Unix socket")?;
+            let self_exe = std::env::current_exe()
+                .and_then(fs::canonicalize)
+                .context("failed to resolve sandbox-claude binary path")?;
+            let real_uid = unsafe { libc::geteuid() };
+            let real_gid = unsafe { libc::getegid() };
+            let tun = &cfg.network.tun;
 
-        let ready_file = paths.run_dir.join(format!("tun-ready-{}.flag", pid));
-        let _ = fs::remove_file(&ready_file);
+            let rpath = paths.run_dir.join("resolv-shared.conf");
+            fs::write(&rpath, format!("nameserver {}\n", tun.gateway))?;
+            let _ = fs::set_permissions(&rpath, fs::Permissions::from_mode(0o644));
+            resolv_conf_path = Some(rpath);
 
-        let mut holder = tokio::process::Command::new(&self_exe)
-            .arg("__tun-holder")
-            .arg("--gate-sock")
-            .arg(gate_sock)
-            .arg("--tun-name")
-            .arg(&tun.interface)
-            .arg("--tun-addr")
-            .arg(&tun.address)
-            .arg("--tun-prefix")
-            .arg(tun.prefix_len.to_string())
-            .arg("--tun-mtu")
-            .arg(tun.mtu.to_string())
-            .arg("--fake-ip-cidr")
-            .arg(&tun.fake_ip_cidr)
-            .arg("--real-uid")
-            .arg(real_uid.to_string())
-            .arg("--real-gid")
-            .arg(real_gid.to_string())
-            .arg("--ready-file")
-            .arg(&ready_file)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("failed to spawn shared `__tun-holder`")?;
+            let ready_file = paths.run_dir.join(format!("tun-ready-{}.flag", pid));
+            let _ = fs::remove_file(&ready_file);
 
-        let hpid = holder.id().context("failed to read `__tun-holder` PID")?;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !ready_file.exists() {
-            if let Some(st) = holder.try_wait()? {
-                bail!("shared `__tun-holder` exited prematurely ({})", st);
+            let mut holder_cmd = tokio::process::Command::new(&self_exe);
+            holder_cmd
+                .arg("__tun-holder")
+                .arg("--gate-sock")
+                .arg(gate_sock)
+                .arg("--tun-name")
+                .arg(&tun.interface)
+                .arg("--tun-addr")
+                .arg(&tun.address)
+                .arg("--tun-prefix")
+                .arg(tun.prefix_len.to_string())
+                .arg("--tun-mtu")
+                .arg(tun.mtu.to_string())
+                .arg("--fake-ip-cidr")
+                .arg(&tun.fake_ip_cidr)
+                .arg("--real-uid")
+                .arg(real_uid.to_string())
+                .arg("--real-gid")
+                .arg(real_gid.to_string())
+                .arg("--ready-file")
+                .arg(&ready_file);
+            // Host -> sandbox port forwarding capability; without the socket the netns is unreachable.
+            if cfg.network.port_forward.enabled {
+                holder_cmd
+                    .arg("--forward-sock")
+                    .arg(crate::port_forward::shared_forward_socket(&paths.run_dir));
             }
-            if Instant::now() >= deadline {
-                let _ = holder.start_kill();
-                bail!("timed out waiting for shared `tun0` holder to become ready");
+            let mut holder = holder_cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .context("failed to spawn shared `__tun-holder`")?;
+
+            let hpid = holder.id().context("failed to read `__tun-holder` PID")?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready_file.exists() {
+                if let Some(st) = holder.try_wait()? {
+                    bail!("shared `__tun-holder` exited prematurely ({})", st);
+                }
+                if Instant::now() >= deadline {
+                    let _ = holder.start_kill();
+                    bail!("timed out waiting for shared `tun0` holder to become ready");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            eprintln!(
+                "[sandbox-claude-daemon] shared `{}` netns active (holder PID={})",
+                tun.interface, hpid
+            );
+            tun_holder_pid = Some(hpid);
+            tun_holder_child = Some(holder);
         }
-        eprintln!(
-            "[sandbox-claude-daemon] shared `{}` netns active (holder PID={})",
-            tun.interface, hpid
-        );
-        tun_holder_pid = Some(hpid);
-        tun_holder_child = Some(holder);
-    }
+
+        Ok::<_, anyhow::Error>((tun_holder_child, tun_holder_pid, resolv_conf_path))
+    };
+
+    let (watchdog_handle, (mut tun_holder_child, tun_holder_pid, resolv_conf_path)) =
+        match tokio::try_join!(watchdog_fut, tun_fut) {
+            Ok(pair) => pair,
+            Err(e) => {
+                proxy_handle.shutdown();
+                egress_mgr.shutdown_sidecar().await;
+                return Err(e);
+            }
+        };
 
     let endpoint = DaemonEndpoint {
         daemon_pid: pid,

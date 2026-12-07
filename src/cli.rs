@@ -40,6 +40,10 @@ pub struct RunOpts {
     #[arg(long, conflicts_with = "account")]
     pub pick_account: bool,
 
+    /// Enable in-sandbox virtual desktop (Xvfb) and built-in Computer Use MCP for this session (Linux)
+    #[arg(long)]
+    pub ui: bool,
+
     /// Arguments passed directly through to `claude`
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub claude_args: Vec<String>,
@@ -122,6 +126,13 @@ pub enum Command {
         action: NetAction,
     },
 
+    /// Reach TCP ports of running sandboxes from the host (Linux TUN): list listeners, forward ports
+    #[command(alias = "ports")]
+    Port {
+        #[command(subcommand)]
+        action: PortAction,
+    },
+
     /// Stream egress proxy and kill-switch audit logs in real time
     Logs {
         /// Show only blocked requests
@@ -147,7 +158,7 @@ pub enum Command {
         force: bool,
     },
 
-    /// Internal sandbox entrypoint (starts local TCP->Unix proxy relay and runs target command)
+    /// Internal sandbox entrypoint (starts local TCP->Unix proxy relay / virtual desktop and runs target command)
     #[command(name = "__sandbox-exec", hide = true)]
     InternalSandboxExec {
         #[arg(long)]
@@ -156,8 +167,29 @@ pub enum Command {
         target: PathBuf,
         #[arg(long)]
         proxy_token: Option<String>,
+        /// Start an isolated in-sandbox Xvfb virtual desktop before launching the target
+        #[arg(long, default_value_t = false)]
+        ui: bool,
+        #[arg(long, default_value_t = 1280)]
+        ui_width: u16,
+        #[arg(long, default_value_t = 800)]
+        ui_height: u16,
+        #[arg(long, default_value = "auto")]
+        ui_wm: String,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        ui_dbus: bool,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        ui_software_gl: bool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+
+    /// Internal built-in Computer Use stdio MCP server (runs inside the sandbox against its virtual X11 display)
+    #[command(name = "__computer-use-mcp", hide = true)]
+    InternalComputerUseMcp {
+        /// Overlay a crosshair cursor indicator on captured screenshots
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        draw_cursor: bool,
     },
 
     /// Internal Linux rootless TUN netns entrypoint (creates tun0 + Fake-DNS and launches bwrap)
@@ -183,6 +215,9 @@ pub enum Command {
         real_gid: u32,
         #[arg(long)]
         bwrap_args_file: PathBuf,
+        /// Unix socket serving host -> sandbox port forwards from inside this netns
+        #[arg(long)]
+        forward_sock: Option<PathBuf>,
     },
 
     /// Internal Linux persistent shared TUN holder (owns the single shared `tun0` netns for all sandboxes)
@@ -206,13 +241,16 @@ pub enum Command {
         real_gid: u32,
         #[arg(long)]
         ready_file: PathBuf,
+        /// Unix socket serving host -> sandbox port forwards from inside this netns
+        #[arg(long)]
+        forward_sock: Option<PathBuf>,
     },
 
     /// Internal shared egress network daemon (one Gate + one Sidecar + one Watchdog + one shared TUN)
     #[command(name = "__net-daemon", hide = true)]
     InternalNetDaemon,
 
-    /// Internal Linux TUN connectivity probe (joins shared tun0 netns via setns and verifies TLS to claude.ai)
+    /// Internal Linux TUN connectivity probe (joins shared tun0 netns via setns and verifies TUN reachability)
     #[command(name = "__tun-probe", hide = true)]
     InternalTunProbe {
         #[arg(long)]
@@ -225,6 +263,9 @@ pub enum Command {
         port: u16,
         #[arg(long)]
         timeout_sec: u64,
+        /// Only verify local tun0 + Fake-DNS responsiveness without dialing the remote TLS endpoint
+        #[arg(long, default_value_t = false)]
+        local_only: bool,
     },
 }
 
@@ -256,6 +297,27 @@ pub enum SandboxAction {
         /// Delete even when sessions are running
         #[arg(long)]
         force: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PortAction {
+    /// List TCP ports listening inside every running sandbox network namespace
+    #[command(alias = "list")]
+    Ls,
+    /// Forward host ports into a sandbox until Ctrl-C (`3000` or `8080:3000` = host:sandbox)
+    #[command(alias = "fwd")]
+    Forward {
+        /// `PORT` or `HOST_PORT:SANDBOX_PORT`
+        #[arg(required = true, value_name = "PORT[:SANDBOX_PORT]")]
+        ports: Vec<String>,
+        /// Host address to listen on (defaults to `[network.port_forward] bind`, normally 127.0.0.1)
+        #[arg(long)]
+        bind: Option<String>,
+        /// Target a standalone (`shared_egress = false`) session by its `sc` PID instead of the
+        /// shared egress namespace
+        #[arg(long, value_name = "PID")]
+        session: Option<u32>,
     },
 }
 

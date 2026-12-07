@@ -184,7 +184,10 @@ pub fn sync_guest_home_references(
         sync.record(old, result);
     }
 
-    write_applied_guest_home(sandbox_home, new_guest_home)?;
+    // Only advance `guest-home.state` when every entry succeeded, so partial failures retry next launch.
+    if sync.failures == 0 {
+        write_applied_guest_home(sandbox_home, new_guest_home)?;
+    }
     Ok(sync)
 }
 
@@ -273,7 +276,7 @@ pub fn collect_stale_guest_homes(
             {
                 found.insert(format!("/home/{user}"));
             }
-        } else if deep && kind == Kind::File {
+        } else if deep && kind == Kind::File && !is_history_or_transcript_file(name) {
             let Ok(Some((bytes, _))) = dir.read_file(name, MAX_TEXT_FILE_BYTES.min(budget)) else {
                 return;
             };
@@ -303,13 +306,16 @@ fn collect_stale_from_text(
     while let Some(pos) = text[idx..].find(PREFIX) {
         let start = idx + pos;
         let user_start = start + PREFIX.len();
+        if user_start >= text.len() {
+            break;
+        }
         let user_end = scan_user_segment(bytes, user_start);
         idx = next_char_boundary(
             text,
             if user_end > user_start {
                 user_end
             } else {
-                user_start + 1
+                (user_start + 1).min(text.len())
             },
         );
 
@@ -355,6 +361,11 @@ fn rewrite_stale_symlink(
 }
 
 fn rewrite_stale_text_file(dir: &Dir, name: &OsStr, old_user: &str, new_user: &str) -> Result<bool> {
+    // Never blindly rewrite chat transcripts or shell command histories (which may legitimately
+    // quote `/home/dev` or `/home/sandbox` in prose/code).
+    if is_history_or_transcript_file(name) {
+        return Ok(false);
+    }
     let Some((bytes, mode)) = dir.read_file(name, MAX_TEXT_FILE_BYTES)? else {
         return Ok(false);
     };
@@ -414,8 +425,16 @@ fn replace_guest_home_refs(text: &str, old_user: &str, new_user: &str) -> Option
     changed.then_some(out)
 }
 
-/// Walks every entry below `root` without following symlinks; `.git` directories and anything
-/// deeper than [`MAX_WALK_DEPTH`] directories are skipped.
+fn is_history_or_transcript_file(name: &OsStr) -> bool {
+    let s = name.to_string_lossy();
+    matches!(
+        s.as_ref(),
+        "history.jsonl" | ".bash_history" | ".zsh_history" | "fish_history"
+    ) || s.ends_with(".jsonl")
+}
+
+/// Walks every entry below `root` without following symlinks; `.git` directories, `.claude/projects`
+/// chat transcripts, and anything deeper than [`MAX_WALK_DEPTH`] directories are skipped.
 ///
 /// Every operation is relative to a directory descriptor opened with `O_NOFOLLOW` from its
 /// parent's descriptor. The sandbox home stays writable for every running session of the same
@@ -425,22 +444,24 @@ fn replace_guest_home_refs(text: &str, old_user: &str, new_user: &str) -> Option
 /// worked on wherever it was moved to — always inside the sandbox home. One descriptor is open
 /// per directory level, so the depth limit also bounds the descriptors in use.
 fn walk_entries(root: &Dir, visit: &mut dyn FnMut(&Dir, &OsStr, Kind)) {
-    fn walk(dir: &Dir, depth: usize, visit: &mut dyn FnMut(&Dir, &OsStr, Kind)) {
+    fn walk(dir: &Dir, depth: usize, in_claude_dir: bool, visit: &mut dyn FnMut(&Dir, &OsStr, Kind)) {
         let Ok(entries) = dir.entries() else {
             return;
         };
         for (name, kind) in entries {
             visit(dir, &name, kind);
+            let skip_dir = name == ".git" || (in_claude_dir && name == "projects");
             if kind == Kind::Dir
-                && name != ".git"
+                && !skip_dir
                 && depth < MAX_WALK_DEPTH
                 && let Ok(sub) = dir.open_dir(&name)
             {
-                walk(&sub, depth + 1, visit);
+                let child_in_claude = depth == 0 && name == ".claude";
+                walk(&sub, depth + 1, child_in_claude, visit);
             }
         }
     }
-    walk(root, 0, visit);
+    walk(root, 0, false, visit);
 }
 
 /// Entry kinds as reported by `readdir` (symlinks are never followed).
@@ -783,7 +804,8 @@ fn scan_user_segment(bytes: &[u8], from: usize) -> usize {
     idx
 }
 
-fn next_char_boundary(text: &str, mut idx: usize) -> usize {
+fn next_char_boundary(text: &str, idx: usize) -> usize {
+    let mut idx = idx.min(text.len());
     while idx < text.len() && !text.is_char_boundary(idx) {
         idx += 1;
     }
@@ -1253,6 +1275,19 @@ mod tests {
         assert_eq!(fs::read_to_string(deepest_walked.join("f")).unwrap(), "/home/ryan\n");
         assert_eq!(fs::read_to_string(deepest_walked.join("d/f")).unwrap(), "/home/adam\n");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_stale_handles_trailing_home_prefix_without_panicking() {
+        let dir = temp_home("trailing-prefix");
+        let home = dir.join("home");
+        write_file(&home.join("end-slash.txt"), "prefix /home/");
+        write_file(&home.join("utf8-after.txt"), "/home/中文/home/");
+        write_file(&home.join("only-prefix.txt"), "/home/");
+
+        let stale = collect_stale_guest_homes(&home, "/home/ryan", true);
+        assert!(stale.is_empty(), "unexpected stale entries: {stale:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
